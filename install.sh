@@ -1,12 +1,17 @@
 #!/usr/bin/env sh
 set -eu
 
-# One-line installer for Agentic SRE:
+# One-line CLI installer for Agentic SRE:
 #   curl -sSL https://raw.githubusercontent.com/taishandev/agentic-sre/main/install.sh | sh
-python3 - "$@" <<'PY'
-import urllib.request
+REPO_SPEC="git+https://github.com/taishandev/agentic-sre.git"
 
-URL = "https://raw.githubusercontent.com/taishandev/agentic-sre/main/skills/agentic-sre/scripts/install.py"
-code = urllib.request.urlopen(URL, timeout=20).read().decode("utf-8")
-exec(compile(code, "install.py", "exec"), {"__name__": "__main__", "__file__": "install.py"})
-PY
+if command -v uvx >/dev/null 2>&1; then
+  exec uvx --from "$REPO_SPEC" agentic-sre setup "$@"
+fi
+
+if command -v pipx >/dev/null 2>&1; then
+  exec pipx run --spec "$REPO_SPEC" agentic-sre setup "$@"
+fi
+
+python3 -m pip install --user --quiet "$REPO_SPEC"
+exec python3 -m agentic_sre.cli setup "$@"

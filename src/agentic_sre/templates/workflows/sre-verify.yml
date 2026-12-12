@@ -1,0 +1,242 @@
+# Stage 4: Agentic SRE — Post-Deploy Verification & Loop-Back (100% LLM-Agnostic)
+#
+# Host-agnostic! Waits until Render / custom deploy is actually LIVE before
+# running the $0-LLM 4-layer verifier (`agentic-sre verify-loop`). Only wakes
+# the Verification Agent (any model in `agents.verify`) if prod fails!
+name: sre-verify
+
+on:
+  deployment_status:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: Deployed commit SHA (defaults to HEAD)
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+  issues: write
+  pull-requests: read
+  actions: write
+  id-token: write
+
+concurrency:
+  group: sre-verify
+  cancel-in-progress: false
+
+jobs:
+  match:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      github.event_name == 'push' ||
+      (github.event_name == 'deployment_status' && github.event.deployment_status.state == 'success')
+    outputs:
+      sha: ${{ steps.resolve.outputs.sha }}
+      incidents: ${{ steps.find.outputs.incidents }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install agentic-sre CLI
+        run: |
+          if [ -d src/agentic_sre ] && [ -f pyproject.toml ]; then
+            python3 -m pip install --quiet .
+          else
+            python3 -m pip install --quiet "git+https://github.com/taishandev/agentic-sre.git"
+          fi
+
+      - id: cfg
+        name: Load deploy config
+        run: agentic-sre role-config verify >> "$GITHUB_OUTPUT"
+
+      - id: resolve
+        name: Resolve deployed SHA & check trigger mode
+        env:
+          TRIGGER: ${{ steps.cfg.outputs.deploy_trigger }}
+          ENV_WANT: ${{ steps.cfg.outputs.deploy_environment }}
+        run: |
+          if [ "${{ github.event_name }}" = "push" ] && [ "$TRIGGER" != "push" ]; then
+            echo "deploy.trigger=$TRIGGER (not push); skipping."
+            echo "sha=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "${{ github.event_name }}" = "deployment_status" ]; then
+            DEPLOY_ENV="${{ github.event.deployment.environment }}"
+            if [ -n "$ENV_WANT" ] && [ "$DEPLOY_ENV" != "$ENV_WANT" ]; then
+              echo "Skipping non-matching deployment environment: $DEPLOY_ENV"
+              echo "sha=" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            SHA="${{ github.event.deployment.sha }}"
+          else
+            SHA="${{ inputs.sha || github.sha }}"
+          fi
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+
+      - id: find
+        name: Wait for live deploy & match incident fixes
+        if: steps.resolve.outputs.sha != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEPLOYED_SHA: ${{ steps.resolve.outputs.sha }}
+          RENDER_API_KEY: ${{ secrets.RENDER_API_KEY }}
+          RENDER_SERVICE_ID: ${{ vars.RENDER_SERVICE_ID }}
+          RENDER_SERVICE_IDS: ${{ vars.RENDER_SERVICE_IDS }}
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          GENERIC_WEBHOOK_URL: ${{ secrets.GENERIC_WEBHOOK_URL }}
+        run: agentic-sre deploy-check >> "$GITHUB_OUTPUT"
+
+  verify:
+    needs: match
+    if: needs.match.outputs.incidents != '' && needs.match.outputs.incidents != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        incident: ${{ fromJSON(needs.match.outputs.incidents) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install agentic-sre CLI
+        run: |
+          if [ -d src/agentic_sre ] && [ -f pyproject.toml ]; then
+            python3 -m pip install --quiet .
+          else
+            python3 -m pip install --quiet "git+https://github.com/taishandev/agentic-sre.git"
+          fi
+
+      - id: poll
+        name: Zero-LLM 4-layer verification poll
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INCIDENT_ISSUE: ${{ matrix.incident.issue }}
+          DEPLOYED_SHA: ${{ needs.match.outputs.sha }}
+          SENTRY_READ_TOKEN: ${{ secrets.SENTRY_READ_TOKEN }}
+          DD_API_KEY: ${{ secrets.DD_API_KEY }}
+          DD_APP_KEY: ${{ secrets.DD_APP_KEY }}
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          GENERIC_WEBHOOK_URL: ${{ secrets.GENERIC_WEBHOOK_URL }}
+          SRE_OWNER: ${{ vars.SRE_OWNER }}
+        run: agentic-sre verify-loop >> "$GITHUB_OUTPUT"
+
+      - id: cfg
+        name: Load Verification Agent config (only on failure)
+        if: steps.poll.outputs.status == 'failed'
+        run: agentic-sre role-config verify >> "$GITHUB_OUTPUT"
+
+      - name: Install optional litellm extra
+        if: steps.poll.outputs.status == 'failed' && steps.cfg.outputs.runner == 'litellm'
+        run: python3 -m pip install --quiet litellm
+
+      - name: Build optional read-only MCP config (only on failure)
+        if: steps.poll.outputs.status == 'failed'
+        env:
+          SENTRY_READ_TOKEN: ${{ secrets.SENTRY_READ_TOKEN }}
+        run: agentic-sre write-mcp-config "$RUNNER_TEMP/mcp.json"
+
+      - name: Assemble Verification Agent prompt
+        if: steps.poll.outputs.status == 'failed'
+        env:
+          OWNER: ${{ vars.SRE_OWNER || steps.cfg.outputs.owner }}
+        run: |
+          cat <<EOF > "$RUNNER_TEMP/sre-prompt.md"
+          Read .github/agentic-sre/prompts/verify.md and follow it strictly.
+
+          REPOSITORY: ${{ github.repository }}
+          INCIDENT ISSUE: #${{ matrix.incident.issue }}
+          FIX PR: #${{ matrix.incident.pr }}
+          DEPLOYED_SHA: ${{ needs.match.outputs.sha }}
+          FAILURE_REASON: ${{ steps.poll.outputs.reason }}
+          NEXT_ATTEMPT: ${{ steps.poll.outputs.next_attempt }}
+          SHOULD_RETRY: ${{ steps.poll.outputs.should_retry }}
+          OWNER: ${OWNER}
+          EOF
+
+      - name: Wake Verification Agent (Claude Code)
+        if: steps.poll.outputs.status == 'failed' && steps.cfg.outputs.runner == 'claude'
+        uses: anthropics/claude-code-action@v1
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          prompt: |
+            Read .github/agentic-sre/prompts/verify.md and follow it strictly.
+
+            REPOSITORY: ${{ github.repository }}
+            INCIDENT ISSUE: #${{ matrix.incident.issue }}
+            FIX PR: #${{ matrix.incident.pr }}
+            DEPLOYED_SHA: ${{ needs.match.outputs.sha }}
+            FAILURE_REASON: ${{ steps.poll.outputs.reason }}
+            NEXT_ATTEMPT: ${{ steps.poll.outputs.next_attempt }}
+            SHOULD_RETRY: ${{ steps.poll.outputs.should_retry }}
+            OWNER: ${{ vars.SRE_OWNER || steps.cfg.outputs.owner }}
+          claude_args: >-
+            --mcp-config ${{ runner.temp }}/mcp.json
+            --max-turns ${{ steps.cfg.outputs.max_turns }}
+            ${{ steps.cfg.outputs.model != '' && format('--model {0}', steps.cfg.outputs.model) || '' }}
+            --allowedTools "mcp__sentry,Read,Glob,Grep,Bash(gh issue view:*),Bash(gh issue comment:*),Bash(gh issue edit:*),Bash(gh pr view:*)"
+            --disallowedTools "mcp__sentry__update_issue"
+
+      - name: Wake Verification Agent (OpenAI Codex)
+        if: steps.poll.outputs.status == 'failed' && steps.cfg.outputs.runner == 'codex'
+        uses: openai/codex-action@v1
+        env:
+          GH_TOKEN: ${{ github.token }}
+        with:
+          openai-api-key: ${{ secrets.OPENAI_API_KEY }}
+          sandbox: read-only
+          prompt: |
+            Read .github/agentic-sre/prompts/verify.md and follow it strictly.
+
+            REPOSITORY: ${{ github.repository }}
+            INCIDENT ISSUE: #${{ matrix.incident.issue }}
+            FIX PR: #${{ matrix.incident.pr }}
+            DEPLOYED_SHA: ${{ needs.match.outputs.sha }}
+            FAILURE_REASON: ${{ steps.poll.outputs.reason }}
+            NEXT_ATTEMPT: ${{ steps.poll.outputs.next_attempt }}
+            SHOULD_RETRY: ${{ steps.poll.outputs.should_retry }}
+            OWNER: ${{ vars.SRE_OWNER || steps.cfg.outputs.owner }}
+
+      - name: Wake Verification Agent (Antigravity / OpenAI-Compat / DeepSeek / OpenRouter / Ollama / LiteLLM / Custom)
+        if: steps.poll.outputs.status == 'failed' && steps.cfg.outputs.runner != 'claude' && steps.cfg.outputs.runner != 'codex'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          TOGETHER_API_KEY: ${{ secrets.TOGETHER_API_KEY }}
+          LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
+          CUSTOM_API_KEY: ${{ secrets.CUSTOM_API_KEY }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          AWS_REGION_NAME: ${{ vars.AWS_REGION_NAME }}
+          AZURE_API_KEY: ${{ secrets.AZURE_API_KEY }}
+          AZURE_API_BASE: ${{ vars.AZURE_API_BASE }}
+        run: agentic-sre run verify --prompt-file "$RUNNER_TEMP/sre-prompt.md"
+
+      - name: Loop back to Fix Agent (or escalate)
+        if: steps.poll.outputs.status == 'failed'
+        env:
+          GH_TOKEN: ${{ secrets.SRE_WORKFLOW_TOKEN || github.token }}
+          ISSUE_NUM: ${{ matrix.incident.issue }}
+          NEXT_ATTEMPT: ${{ steps.poll.outputs.next_attempt }}
+          SHOULD_RETRY: ${{ steps.poll.outputs.should_retry }}
+        run: |
+          gh issue edit "$ISSUE_NUM" --remove-label fix-deployed || true
+          if [ "$SHOULD_RETRY" = "true" ]; then
+            gh workflow run sre-fix.yml -f issue="$ISSUE_NUM" -f attempt="$NEXT_ATTEMPT" -f reason=recurring || true
+          else
+            gh issue edit "$ISSUE_NUM" --add-label needs-human || true
+          fi

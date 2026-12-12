@@ -23,8 +23,14 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
-        with:
-          sparse-checkout: .github/agentic-sre/scripts
+
+      - name: Install agentic-sre CLI
+        run: |
+          if [ -d src/agentic_sre ] && [ -f pyproject.toml ]; then
+            python3 -m pip install --quiet .
+          else
+            python3 -m pip install --quiet "git+https://github.com/taishandev/agentic-sre.git"
+          fi
 
       - name: Send incident notifications
         env:
@@ -32,4 +38,4 @@ jobs:
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
           PAGERDUTY_ROUTING_KEY: ${{ secrets.PAGERDUTY_ROUTING_KEY }}
           GENERIC_WEBHOOK_URL: ${{ secrets.GENERIC_WEBHOOK_URL }}
-        run: python3 .github/agentic-sre/scripts/notify.py
+        run: agentic-sre notify

@@ -1,13 +1,8 @@
-# Stage 2: Agentic SRE — Fix Agent
+# Stage 2: Agentic SRE — Fix Agent (100% LLM-Agnostic)
 #
-# Triggers automatically when:
-#   - Any GitHub issue is labeled `incident` (works with ANY alert tool's GitHub integration)
-#   - Dispatched by `sre-poll.yml`, the optional Cloudflare Webhook Worker,
-#     `sre-review.yml` (on review block), or `sre-verify.yml` (on prod recurrence)
-#   - Run manually: `gh workflow run sre-fix.yml -f issue=<number>`
-#
-# Billing: works with EITHER `CLAUDE_CODE_OAUTH_TOKEN` (Claude Pro/Max subscription)
-# OR `ANTHROPIC_API_KEY`.
+# Configure ANY runner/model in `agentic-sre.json` under `agents.default` or `agents.fix`:
+#   claude, antigravity, codex, deepseek, openrouter, gemini, openai, ollama,
+#   openai-compat, litellm, custom
 name: sre-fix
 
 on:
@@ -64,17 +59,21 @@ jobs:
         with:
           fetch-depth: 0
 
-      - id: cfg
-        name: Load agentic-sre.json
+      - name: Install agentic-sre CLI
         run: |
-          echo "provider=$(jq -r '.agent.provider // "claude"' agentic-sre.json)" >> "$GITHUB_OUTPUT"
-          echo "model=$(jq -r '.agent.model // ""' agentic-sre.json)" >> "$GITHUB_OUTPUT"
-          echo "custom_cmd=$(jq -r '.agent.custom_cmd // ""' agentic-sre.json)" >> "$GITHUB_OUTPUT"
-          echo "setup_cmd=$(jq -r '.repo.setup_cmd // ""' agentic-sre.json)" >> "$GITHUB_OUTPUT"
-          echo "lint_cmd=$(jq -r '.repo.lint_cmd // ""' agentic-sre.json)" >> "$GITHUB_OUTPUT"
-          echo "test_cmd=$(jq -r '.repo.test_cmd // ""' agentic-sre.json)" >> "$GITHUB_OUTPUT"
-          echo "owner=$(jq -r '.repo.owner // ""' agentic-sre.json)" >> "$GITHUB_OUTPUT"
-          echo "max_turns=$(jq -r '.agent.fix_max_turns // 60' agentic-sre.json)" >> "$GITHUB_OUTPUT"
+          if [ -d src/agentic_sre ] && [ -f pyproject.toml ]; then
+            python3 -m pip install --quiet .
+          else
+            python3 -m pip install --quiet "git+https://github.com/taishandev/agentic-sre.git"
+          fi
+
+      - id: cfg
+        name: Load per-role config
+        run: agentic-sre role-config fix >> "$GITHUB_OUTPUT"
+
+      - name: Install optional litellm extra
+        if: steps.cfg.outputs.runner == 'litellm'
+        run: python3 -m pip install --quiet litellm
 
       - name: Mark issue as agent-fix
         env:
@@ -90,35 +89,37 @@ jobs:
           git config user.name "agentic-sre[bot]"
           git config user.email "agentic-sre[bot]@users.noreply.github.com"
 
-      - name: Build optional MCP config (Sentry / custom read-only MCPs)
+      - name: Build optional read-only MCP config
         env:
           SENTRY_READ_TOKEN: ${{ secrets.SENTRY_READ_TOKEN }}
-        run: |
-          python3 - <<'PY'
-          import json, os
-          cfg = json.load(open("agentic-sre.json"))
-          servers = dict(cfg.get("mcp_servers") or {})
-          sentry_tok = (os.environ.get("SENTRY_READ_TOKEN") or "").strip()
-          if sentry_tok and "sentry" not in servers:
-              servers["sentry"] = {
-                  "command": "npx",
-                  "args": ["-y", "@sentry/mcp-server@latest"],
-                  "env": {"SENTRY_ACCESS_TOKEN": sentry_tok},
-              }
-          with open(os.path.join(os.environ["RUNNER_TEMP"], "mcp.json"), "w") as fh:
-              json.dump({"mcpServers": servers}, fh)
-          PY
+        run: agentic-sre write-mcp-config "$RUNNER_TEMP/mcp.json"
 
       - name: Gather recent deploy & runtime context (read-only)
         env:
           RENDER_API_KEY: ${{ secrets.RENDER_API_KEY }}
           RENDER_SERVICE_ID: ${{ vars.RENDER_SERVICE_ID }}
+          RENDER_SERVICE_IDS: ${{ vars.RENDER_SERVICE_IDS }}
           VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
           VERCEL_PROJECT_ID: ${{ vars.VERCEL_PROJECT_ID }}
-        run: python3 .github/agentic-sre/scripts/fetch_logs.py > "$RUNNER_TEMP/deploy-context.md" || true
+        run: agentic-sre fetch-logs > "$RUNNER_TEMP/deploy-context.md" || true
+
+      - name: Assemble Fix Agent prompt
+        env:
+          OWNER: ${{ vars.SRE_OWNER || steps.cfg.outputs.owner }}
+        run: |
+          cat <<EOF > "$RUNNER_TEMP/sre-prompt.md"
+          Read .github/agentic-sre/prompts/fix.md, agentic-sre.json, and ${RUNNER_TEMP}/deploy-context.md, and follow them strictly.
+
+          REPOSITORY: ${{ github.repository }}
+          INCIDENT ISSUE: #${ISSUE_NUM}
+          ATTEMPT: ${ATTEMPT}
+          REASON: ${REASON}
+          EXISTING PR (if review_blocked): ${PR_NUMBER}
+          OWNER (GitHub login): ${OWNER}
+          EOF
 
       - name: Run Fix Agent (Claude Code)
-        if: steps.cfg.outputs.provider == 'claude'
+        if: steps.cfg.outputs.runner == 'claude'
         uses: anthropics/claude-code-action@v1
         with:
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
@@ -135,35 +136,12 @@ jobs:
           claude_args: >-
             --mcp-config ${{ runner.temp }}/mcp.json
             --max-turns ${{ steps.cfg.outputs.max_turns }}
-            --allowedTools "mcp__sentry,Read,Edit,Write,Glob,Grep,Bash(git:*),Bash(gh issue view:*),Bash(gh issue comment:*),Bash(gh issue edit:*),Bash(gh pr create:*),Bash(gh pr list:*),Bash(gh pr view:*),Bash(gh api:*),Bash(npm:*),Bash(pnpm:*),Bash(yarn:*),Bash(bun:*),Bash(pytest:*),Bash(uv:*),Bash(python3:*),Bash(.venv/bin/*),Bash(make:*),Bash(go:*),Bash(cargo:*)"
+            ${{ steps.cfg.outputs.model != '' && format('--model {0}', steps.cfg.outputs.model) || '' }}
+            --allowedTools "mcp__sentry,Read,Edit,Write,Glob,Grep,Bash(git:*),Bash(gh issue view:*),Bash(gh issue comment:*),Bash(gh issue edit:*),Bash(gh pr create:*),Bash(gh pr list:*),Bash(gh pr view:*),Bash(npm:*),Bash(pnpm:*),Bash(yarn:*),Bash(bun:*),Bash(pytest:*),Bash(uv run:*),Bash(.venv/bin/pytest:*),Bash(.venv/bin/ruff:*),Bash(ruff:*),Bash(make:*),Bash(go test:*),Bash(go vet:*),Bash(cargo test:*),Bash(cargo clippy:*),Bash(cargo check:*)"
             --disallowedTools "mcp__sentry__update_issue"
 
-      - name: Run Fix Agent (Google Antigravity CLI)
-        if: steps.cfg.outputs.provider == 'antigravity'
-        env:
-          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          GH_TOKEN: ${{ secrets.SRE_WORKFLOW_TOKEN || github.token }}
-          AGY_MODEL: ${{ steps.cfg.outputs.model }}
-        run: |
-          curl -fsSL https://antigravity.google/cli/install.sh | bash
-          mkdir -p ~/.gemini/antigravity-cli
-          echo '{"modelProvider":"gemini"}' > ~/.gemini/antigravity-cli/settings.json
-          PROMPT=$(cat <<EOF
-          Read .github/agentic-sre/prompts/fix.md, agentic-sre.json, and ${RUNNER_TEMP}/deploy-context.md, and follow them strictly.
-          REPOSITORY: ${{ github.repository }}
-          INCIDENT ISSUE: #${ISSUE_NUM}
-          ATTEMPT: ${ATTEMPT}
-          REASON: ${REASON}
-          EXISTING PR (if review_blocked): ${PR_NUMBER}
-          OWNER (GitHub login): ${{ vars.SRE_OWNER || steps.cfg.outputs.owner }}
-          EOF
-          )
-          MODEL_ARGS=()
-          if [ -n "$AGY_MODEL" ]; then MODEL_ARGS=(--model "$AGY_MODEL"); fi
-          ~/.local/bin/agy -p "$PROMPT" --output-format json --print-timeout 35m --dangerously-skip-permissions "${MODEL_ARGS[@]}" | jq -r '.status, .response // .error'
-
       - name: Run Fix Agent (OpenAI Codex)
-        if: steps.cfg.outputs.provider == 'codex'
+        if: steps.cfg.outputs.runner == 'codex'
         uses: openai/codex-action@v1
         env:
           GH_TOKEN: ${{ secrets.SRE_WORKFLOW_TOKEN || github.token }}
@@ -180,22 +158,22 @@ jobs:
             EXISTING PR (if review_blocked): ${{ env.PR_NUMBER }}
             OWNER (GitHub login): ${{ vars.SRE_OWNER || steps.cfg.outputs.owner }}
 
-      - name: Run Fix Agent (Custom CLI / Any LLM)
-        if: steps.cfg.outputs.provider == 'custom'
+      - name: Run Fix Agent (Antigravity / OpenAI-Compat / DeepSeek / OpenRouter / Ollama / LiteLLM / Custom)
+        if: steps.cfg.outputs.runner != 'claude' && steps.cfg.outputs.runner != 'codex'
         env:
           GH_TOKEN: ${{ secrets.SRE_WORKFLOW_TOKEN || github.token }}
-          CUSTOM_API_KEY: ${{ secrets.CUSTOM_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
-          CUSTOM_CMD: ${{ steps.cfg.outputs.custom_cmd }}
-        run: |
-          cat <<EOF > "$RUNNER_TEMP/sre-prompt.md"
-          Read .github/agentic-sre/prompts/fix.md, agentic-sre.json, and ${RUNNER_TEMP}/deploy-context.md, and follow them strictly.
-          REPOSITORY: ${{ github.repository }}
-          INCIDENT ISSUE: #${ISSUE_NUM}
-          ATTEMPT: ${ATTEMPT}
-          REASON: ${REASON}
-          EXISTING PR (if review_blocked): ${PR_NUMBER}
-          OWNER (GitHub login): ${{ vars.SRE_OWNER || steps.cfg.outputs.owner }}
-          EOF
-          export SRE_PROMPT_FILE="$RUNNER_TEMP/sre-prompt.md"
-          bash -c "$CUSTOM_CMD"
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          TOGETHER_API_KEY: ${{ secrets.TOGETHER_API_KEY }}
+          LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
+          CUSTOM_API_KEY: ${{ secrets.CUSTOM_API_KEY }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          AWS_REGION_NAME: ${{ vars.AWS_REGION_NAME }}
+          AZURE_API_KEY: ${{ secrets.AZURE_API_KEY }}
+          AZURE_API_BASE: ${{ vars.AZURE_API_BASE }}
+        run: agentic-sre run fix --prompt-file "$RUNNER_TEMP/sre-prompt.md"

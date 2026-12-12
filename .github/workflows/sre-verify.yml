@@ -1,12 +1,8 @@
-# Stage 4: Agentic SRE — Post-Deploy Verification & Loop-Back
+# Stage 4: Agentic SRE — Post-Deploy Verification & Loop-Back (100% LLM-Agnostic)
 #
-# Host-agnostic! Works automatically with:
-#   - Vercel, Railway, Fly.io, Cloudflare Pages, GitHub Actions (via `deployment_status`)
-#   - Render, AWS, custom CI (via `workflow_dispatch` with `sha`, or optional Cloudflare Worker)
-#   - Any push-to-deploy repo (set `deploy.trigger: "push"` in `agentic-sre.json`)
-#
-# Runs a $0-LLM Python verification loop first (healthcheck + source recurrence).
-# Only wakes the Verification Agent + loops back to Fix Agent if prod fails!
+# Host-agnostic! Waits until Render / custom deploy is actually LIVE before
+# running the $0-LLM 4-layer verifier (`agentic-sre verify-loop`). Only wakes
+# the Verification Agent (any model in `agents.verify`) if prod fails!
 name: sre-verify
 
 on:
@@ -34,7 +30,7 @@ concurrency:
 jobs:
   match:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     if: >-
       github.event_name == 'workflow_dispatch' ||
       github.event_name == 'push' ||
@@ -47,11 +43,24 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Install agentic-sre CLI
+        run: |
+          if [ -d src/agentic_sre ] && [ -f pyproject.toml ]; then
+            python3 -m pip install --quiet .
+          else
+            python3 -m pip install --quiet "git+https://github.com/taishandev/agentic-sre.git"
+          fi
+
+      - id: cfg
+        name: Load deploy config
+        run: agentic-sre role-config verify >> "$GITHUB_OUTPUT"
+
       - id: resolve
         name: Resolve deployed SHA & check trigger mode
+        env:
+          TRIGGER: ${{ steps.cfg.outputs.deploy_trigger }}
+          ENV_WANT: ${{ steps.cfg.outputs.deploy_environment }}
         run: |
-          TRIGGER=$(jq -r '.deploy.trigger // "deployment_status"' agentic-sre.json)
-          ENV_WANT=$(jq -r '.deploy.environment // "production"' agentic-sre.json)
           if [ "${{ github.event_name }}" = "push" ] && [ "$TRIGGER" != "push" ]; then
             echo "deploy.trigger=$TRIGGER (not push); skipping."
             echo "sha=" >> "$GITHUB_OUTPUT"
@@ -71,15 +80,18 @@ jobs:
           echo "sha=$SHA" >> "$GITHUB_OUTPUT"
 
       - id: find
-        name: Match deployed incident fixes
+        name: Wait for live deploy & match incident fixes
         if: steps.resolve.outputs.sha != ''
         env:
           GH_TOKEN: ${{ github.token }}
           DEPLOYED_SHA: ${{ steps.resolve.outputs.sha }}
+          RENDER_API_KEY: ${{ secrets.RENDER_API_KEY }}
+          RENDER_SERVICE_ID: ${{ vars.RENDER_SERVICE_ID }}
+          RENDER_SERVICE_IDS: ${{ vars.RENDER_SERVICE_IDS }}
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
           SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
           GENERIC_WEBHOOK_URL: ${{ secrets.GENERIC_WEBHOOK_URL }}
-        run: python3 .github/agentic-sre/scripts/deploy_check.py >> "$GITHUB_OUTPUT"
+        run: agentic-sre deploy-check >> "$GITHUB_OUTPUT"
 
   verify:
     needs: match
@@ -94,8 +106,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Install agentic-sre CLI
+        run: |
+          if [ -d src/agentic_sre ] && [ -f pyproject.toml ]; then
+            python3 -m pip install --quiet .
+          else
+            python3 -m pip install --quiet "git+https://github.com/taishandev/agentic-sre.git"
+          fi
+
       - id: poll
-        name: Zero-LLM verification poll (healthcheck + alert source)
+        name: Zero-LLM 4-layer verification poll
         env:
           GH_TOKEN: ${{ github.token }}
           INCIDENT_ISSUE: ${{ matrix.incident.issue }}
@@ -107,38 +127,43 @@ jobs:
           SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
           GENERIC_WEBHOOK_URL: ${{ secrets.GENERIC_WEBHOOK_URL }}
           SRE_OWNER: ${{ vars.SRE_OWNER }}
-        run: python3 .github/agentic-sre/scripts/verify_loop.py >> "$GITHUB_OUTPUT"
+        run: agentic-sre verify-loop >> "$GITHUB_OUTPUT"
 
-      - name: Build optional MCP config (only on failure)
+      - id: cfg
+        name: Load Verification Agent config (only on failure)
+        if: steps.poll.outputs.status == 'failed'
+        run: agentic-sre role-config verify >> "$GITHUB_OUTPUT"
+
+      - name: Install optional litellm extra
+        if: steps.poll.outputs.status == 'failed' && steps.cfg.outputs.runner == 'litellm'
+        run: python3 -m pip install --quiet litellm
+
+      - name: Build optional read-only MCP config (only on failure)
         if: steps.poll.outputs.status == 'failed'
         env:
           SENTRY_READ_TOKEN: ${{ secrets.SENTRY_READ_TOKEN }}
-        run: |
-          python3 - <<'PY'
-          import json, os
-          cfg = json.load(open("agentic-sre.json"))
-          servers = dict(cfg.get("mcp_servers") or {})
-          sentry_tok = (os.environ.get("SENTRY_READ_TOKEN") or "").strip()
-          if sentry_tok and "sentry" not in servers:
-              servers["sentry"] = {
-                  "command": "npx",
-                  "args": ["-y", "@sentry/mcp-server@latest"],
-                  "env": {"SENTRY_ACCESS_TOKEN": sentry_tok},
-              }
-          with open(os.path.join(os.environ["RUNNER_TEMP"], "mcp.json"), "w") as fh:
-              json.dump({"mcpServers": servers}, fh)
-          PY
+        run: agentic-sre write-mcp-config "$RUNNER_TEMP/mcp.json"
 
-      - id: cfg
-        name: Load agent provider
+      - name: Assemble Verification Agent prompt
         if: steps.poll.outputs.status == 'failed'
+        env:
+          OWNER: ${{ vars.SRE_OWNER || steps.cfg.outputs.owner }}
         run: |
-          echo "provider=$(jq -r '.agent.provider // "claude"' agentic-sre.json)" >> "$GITHUB_OUTPUT"
-          echo "model=$(jq -r '.agent.model // ""' agentic-sre.json)" >> "$GITHUB_OUTPUT"
-          echo "custom_cmd=$(jq -r '.agent.custom_cmd // ""' agentic-sre.json)" >> "$GITHUB_OUTPUT"
+          cat <<EOF > "$RUNNER_TEMP/sre-prompt.md"
+          Read .github/agentic-sre/prompts/verify.md and follow it strictly.
+
+          REPOSITORY: ${{ github.repository }}
+          INCIDENT ISSUE: #${{ matrix.incident.issue }}
+          FIX PR: #${{ matrix.incident.pr }}
+          DEPLOYED_SHA: ${{ needs.match.outputs.sha }}
+          FAILURE_REASON: ${{ steps.poll.outputs.reason }}
+          NEXT_ATTEMPT: ${{ steps.poll.outputs.next_attempt }}
+          SHOULD_RETRY: ${{ steps.poll.outputs.should_retry }}
+          OWNER: ${OWNER}
+          EOF
 
       - name: Wake Verification Agent (Claude Code)
-        if: steps.poll.outputs.status == 'failed' && steps.cfg.outputs.provider == 'claude'
+        if: steps.poll.outputs.status == 'failed' && steps.cfg.outputs.runner == 'claude'
         uses: anthropics/claude-code-action@v1
         with:
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
@@ -153,41 +178,16 @@ jobs:
             FAILURE_REASON: ${{ steps.poll.outputs.reason }}
             NEXT_ATTEMPT: ${{ steps.poll.outputs.next_attempt }}
             SHOULD_RETRY: ${{ steps.poll.outputs.should_retry }}
-            OWNER: ${{ vars.SRE_OWNER }}
+            OWNER: ${{ vars.SRE_OWNER || steps.cfg.outputs.owner }}
           claude_args: >-
             --mcp-config ${{ runner.temp }}/mcp.json
-            --max-turns 20
+            --max-turns ${{ steps.cfg.outputs.max_turns }}
+            ${{ steps.cfg.outputs.model != '' && format('--model {0}', steps.cfg.outputs.model) || '' }}
             --allowedTools "mcp__sentry,Read,Glob,Grep,Bash(gh issue view:*),Bash(gh issue comment:*),Bash(gh issue edit:*),Bash(gh pr view:*)"
             --disallowedTools "mcp__sentry__update_issue"
 
-      - name: Wake Verification Agent (Google Antigravity CLI)
-        if: steps.poll.outputs.status == 'failed' && steps.cfg.outputs.provider == 'antigravity'
-        env:
-          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          GH_TOKEN: ${{ github.token }}
-          AGY_MODEL: ${{ steps.cfg.outputs.model }}
-        run: |
-          curl -fsSL https://antigravity.google/cli/install.sh | bash
-          mkdir -p ~/.gemini/antigravity-cli
-          echo '{"modelProvider":"gemini"}' > ~/.gemini/antigravity-cli/settings.json
-          PROMPT=$(cat <<EOF
-          Read .github/agentic-sre/prompts/verify.md and follow it strictly.
-          REPOSITORY: ${{ github.repository }}
-          INCIDENT ISSUE: #${{ matrix.incident.issue }}
-          FIX PR: #${{ matrix.incident.pr }}
-          DEPLOYED_SHA: ${{ needs.match.outputs.sha }}
-          FAILURE_REASON: ${{ steps.poll.outputs.reason }}
-          NEXT_ATTEMPT: ${{ steps.poll.outputs.next_attempt }}
-          SHOULD_RETRY: ${{ steps.poll.outputs.should_retry }}
-          OWNER: ${{ vars.SRE_OWNER }}
-          EOF
-          )
-          MODEL_ARGS=()
-          if [ -n "$AGY_MODEL" ]; then MODEL_ARGS=(--model "$AGY_MODEL"); fi
-          ~/.local/bin/agy -p "$PROMPT" --output-format json --print-timeout 15m --dangerously-skip-permissions "${MODEL_ARGS[@]}" | jq -r '.status, .response // .error'
-
       - name: Wake Verification Agent (OpenAI Codex)
-        if: steps.poll.outputs.status == 'failed' && steps.cfg.outputs.provider == 'codex'
+        if: steps.poll.outputs.status == 'failed' && steps.cfg.outputs.runner == 'codex'
         uses: openai/codex-action@v1
         env:
           GH_TOKEN: ${{ github.token }}
@@ -204,29 +204,27 @@ jobs:
             FAILURE_REASON: ${{ steps.poll.outputs.reason }}
             NEXT_ATTEMPT: ${{ steps.poll.outputs.next_attempt }}
             SHOULD_RETRY: ${{ steps.poll.outputs.should_retry }}
-            OWNER: ${{ vars.SRE_OWNER }}
+            OWNER: ${{ vars.SRE_OWNER || steps.cfg.outputs.owner }}
 
-      - name: Wake Verification Agent (Custom CLI / Any LLM)
-        if: steps.poll.outputs.status == 'failed' && steps.cfg.outputs.provider == 'custom'
+      - name: Wake Verification Agent (Antigravity / OpenAI-Compat / DeepSeek / OpenRouter / Ollama / LiteLLM / Custom)
+        if: steps.poll.outputs.status == 'failed' && steps.cfg.outputs.runner != 'claude' && steps.cfg.outputs.runner != 'codex'
         env:
           GH_TOKEN: ${{ github.token }}
-          CUSTOM_API_KEY: ${{ secrets.CUSTOM_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
-          CUSTOM_CMD: ${{ steps.cfg.outputs.custom_cmd }}
-        run: |
-          cat <<EOF > "$RUNNER_TEMP/sre-prompt.md"
-          Read .github/agentic-sre/prompts/verify.md and follow it strictly.
-          REPOSITORY: ${{ github.repository }}
-          INCIDENT ISSUE: #${{ matrix.incident.issue }}
-          FIX PR: #${{ matrix.incident.pr }}
-          DEPLOYED_SHA: ${{ needs.match.outputs.sha }}
-          FAILURE_REASON: ${{ steps.poll.outputs.reason }}
-          NEXT_ATTEMPT: ${{ steps.poll.outputs.next_attempt }}
-          SHOULD_RETRY: ${{ steps.poll.outputs.should_retry }}
-          OWNER: ${{ vars.SRE_OWNER }}
-          EOF
-          export SRE_PROMPT_FILE="$RUNNER_TEMP/sre-prompt.md"
-          bash -c "$CUSTOM_CMD"
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          TOGETHER_API_KEY: ${{ secrets.TOGETHER_API_KEY }}
+          LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
+          CUSTOM_API_KEY: ${{ secrets.CUSTOM_API_KEY }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          AWS_REGION_NAME: ${{ vars.AWS_REGION_NAME }}
+          AZURE_API_KEY: ${{ secrets.AZURE_API_KEY }}
+          AZURE_API_BASE: ${{ vars.AZURE_API_BASE }}
+        run: agentic-sre run verify --prompt-file "$RUNNER_TEMP/sre-prompt.md"
 
       - name: Loop back to Fix Agent (or escalate)
         if: steps.poll.outputs.status == 'failed'

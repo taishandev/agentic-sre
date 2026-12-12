@@ -1,12 +1,4 @@
-"""Platform-agnostic read-only deploy & runtime log fetcher + log-sweep checker.
-
-Used by BOTH:
-- Fix Agent (`sre-fix.yml`): gives immediate context on recent deploys & runtime logs.
-- Verification Agent (`verify_loop.py`): sweeps post-deploy logs for (a) recurrence
-  of the original exception signature AND (b) any new unhandled crash spike!
-
-Zero external dependencies (Python stdlib only).
-"""
+"""Platform-agnostic read-only deploy & runtime log fetcher + log-sweep checker."""
 
 from __future__ import annotations
 
@@ -19,7 +11,7 @@ import urllib.parse
 import urllib.request
 from typing import Any
 
-from config import load_config
+from agentic_sre.config import load_config
 
 _CRASH_LINE_RE = re.compile(
     r"(?:Traceback \(most recent call last\)|UnhandledPromiseRejection|FATAL|PANIC:|"
@@ -44,7 +36,7 @@ def fetch_render_deploys(api_key: str, service_id: str) -> str:
         d = item.get("deploy", item)
         commit = (d.get("commit") or {}).get("id", "")[:8]
         msg = ((d.get("commit") or {}).get("message") or "").splitlines()[0][:80]
-        lines.append(f"- `{d.get('status')}` commit `{commit}` ({d.get('createdAt', '')}) — {msg}")
+        lines.append(f"- `{d.get('status')}` commit `{commit}` ({d.get('createdAt', '')}): {msg}")
     return "\n".join(lines)
 
 
@@ -55,12 +47,11 @@ def fetch_vercel_deploys(token: str, project_id: str) -> str:
     for d in (data.get("deployments") or [])[:5]:
         sha = ((d.get("meta") or {}).get("githubCommitSha") or "")[:8]
         msg = ((d.get("meta") or {}).get("githubCommitMessage") or "").splitlines()[0][:80]
-        lines.append(f"- `{d.get('state')}` commit `{sha}` ({d.get('url', '')}) — {msg}")
+        lines.append(f"- `{d.get('state')}` commit `{sha}` ({d.get('url', '')}): {msg}")
     return "\n".join(lines)
 
 
 def fetch_runtime_logs(cfg: dict[str, Any]) -> str:
-    """Pull recent runtime logs via configured `deploy.log_cmd` (works for Render/Vercel/Fly/AWS/etc.)."""
     log_cmd = (cfg.get("deploy", {}).get("log_cmd") or "").strip()
     if not log_cmd:
         return ""
@@ -69,10 +60,8 @@ def fetch_runtime_logs(cfg: dict[str, Any]) -> str:
 
 
 def extract_error_signature(issue_title: str) -> str:
-    """Extract a recognizable error class / token from an incident title for log matching."""
     cleaned = re.sub(r"^\[[^\]]+\]\s*", "", issue_title or "").strip()
     cleaned = re.sub(r"^[A-Z][A-Z0-9_-]{1,20}-\d+:\s*", "", cleaned).strip()
-    # Prefer exception class like `KeyError`, `TypeError`, `NullPointerException`
     exc_match = re.search(r"\b([A-Za-z0-9_]*(?:Error|Exception|Panic|Fault))\b", cleaned)
     if exc_match:
         return exc_match.group(1)
@@ -80,7 +69,6 @@ def extract_error_signature(issue_title: str) -> str:
 
 
 def sweep_logs_for_regression(logs: str, error_signature: str = "", crash_threshold: int = 3) -> tuple[bool, str]:
-    """Scan post-deploy runtime logs for BOTH exact-bug recurrence and collateral crash spikes."""
     if not logs.strip():
         return True, "no logs to inspect"
     lines = logs.splitlines()
@@ -105,8 +93,8 @@ def fetch_git_context(limit: int = 12) -> str:
     return "## Recent Git History\n```text\n" + res.stdout.strip()[:3000] + "\n```"
 
 
-def main() -> None:
-    cfg = load_config()
+def collect_deploy_context(cfg: dict[str, Any] | None = None) -> str:
+    cfg = cfg or load_config()
     sections: list[str] = []
 
     git_ctx = fetch_git_context()
@@ -136,8 +124,4 @@ def main() -> None:
     except Exception as exc:  # noqa: BLE001
         print(f"[fetch_logs] log_cmd failed: {exc}", file=sys.stderr)
 
-    print("\n\n".join(sections))
-
-
-if __name__ == "__main__":
-    main()
+    return "\n\n".join(sections)

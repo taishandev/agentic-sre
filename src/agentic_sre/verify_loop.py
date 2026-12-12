@@ -1,25 +1,7 @@
-"""4-layer honest post-deploy verifier ($0 LLM cost on clean/watching outcomes).
+"""4-layer honest post-deploy verifier ($0 LLM cost unless something fails).
 
-Never fakes `✅ Verified` off a bare `/health` 200. Instead runs 4 honest layers:
-  1. Exact-bug recurrence check (Sentry / Datadog): distinguishes frequent bugs
-     (expected >=3 events in window -> actively verifiable!) from rare/scheduled
-     bugs (e.g. runs every Thursday -> cannot prove in 15m!).
-  2. Post-deploy runtime log sweep (`deploy.log_cmd`): checks BOTH original error
-     signature AND new collateral crash spikes!
-  3. Targeted read-only smoke/repro command (`deploy.smoke_cmd`): actively verifies
-     real user paths / endpoints.
-  4. Boot check (`deploy.healthcheck_url`): catches startup crashes ONLY (never
-     claims a subtle bug is verified by itself).
-
-Outputs 3 honest automatic outcomes:
-  - `status=verified` -> strong active proof (frequent bug dropped to 0, or smoke_cmd
-                         + clean logs passed). Auto-closes GitHub issue if configured.
-  - `status=watching` -> deploy & logs are healthy, but bug is too rare/scheduled to
-                         prove immediately. Auto-closes with `watching-recurrence`
-                         ("assumed fixed unless it comes back") — automatically reopens
-                         and retries Fix Agent if it ever fires again!
-  - `status=failed`   -> bug recurred, new log crash spike, smoke failed, or boot failed.
-                         Wakes Verification Agent + loops back to Fix Agent (or pages human).
+Stamps `<!-- agentic-sre-verified sha=... at=... -->` when closing an issue so
+`poll_incidents.py` never reopens it until genuinely NEW post-deploy events occur.
 """
 
 from __future__ import annotations
@@ -34,10 +16,16 @@ import urllib.error
 import urllib.request
 from typing import Any
 
-from config import get_owner, load_config
-from fetch_logs import extract_error_signature, fetch_runtime_logs, sweep_logs_for_regression
-from notify import notify_all
-from sources import check_datadog_recurrence, check_sentry_rate_per_hour, check_sentry_recurrence, parse_issue_marker
+from agentic_sre.config import get_owner, load_config
+from agentic_sre.fetch_logs import extract_error_signature, fetch_runtime_logs, sweep_logs_for_regression
+from agentic_sre.notify import notify_all
+from agentic_sre.sources import (
+    check_datadog_recurrence,
+    check_sentry_rate_per_hour,
+    check_sentry_recurrence,
+    make_verified_marker,
+    parse_issue_marker,
+)
 
 
 def check_healthcheck(url: str, expected_status: int = 200) -> tuple[bool, str]:
@@ -72,25 +60,18 @@ def classify_verifiability(
     has_smoke_cmd: bool,
     has_log_cmd: bool,
 ) -> tuple[str, str]:
-    """Decide whether this bug can be actively proven right now or should auto-watch.
-
-    Returns (mode, reason) where mode is:
-      - `active`   -> enough signal to honestly emit `✅ Verified` if clean
-      - `watching` -> bug is rare/scheduled/unprovable right now; verify boot+logs
-                      once, then auto-close as `watching-recurrence`
-    """
     if has_smoke_cmd:
         return "active", "targeted smoke_cmd configured"
     if source == "sentry" and prior_rate_per_hour is not None:
         expected = prior_rate_per_hour * (window_minutes / 60.0)
         if expected >= 3.0:
             return "active", f"frequent bug (~{expected:.1f} events expected in {window_minutes}m)"
-        return "watching", f"low-frequency/scheduled bug (~{prior_rate_per_hour:.2f} events/hr; {window_minutes}m of silence cannot prove fix)"
+        return "watching", f"low-frequency/scheduled bug (~{prior_rate_per_hour:.2f} events/hr)"
     if source == "datadog":
         return "active", "Datadog monitor state check"
     if has_log_cmd:
-        return "watching", "runtime log sweep checks deploy health, but rare bugs stay armed for recurrence"
-    return "watching", "no high-frequency error feed or smoke_cmd; deploy checked and armed for recurrence"
+        return "watching", "runtime log sweep checked deploy health; rare bugs stay armed"
+    return "watching", "no active error feed or smoke_cmd; deploy checked and armed for recurrence"
 
 
 def run_single_pass(
@@ -104,7 +85,6 @@ def run_single_pass(
 ) -> tuple[bool, str]:
     deploy_cfg = cfg.get("deploy", {})
 
-    # Layer 4 (boot check): catch startup crash-loops first
     ok, msg = check_healthcheck(
         str(deploy_cfg.get("healthcheck_url") or ""),
         int(deploy_cfg.get("healthcheck_expected_status") or 200),
@@ -112,12 +92,10 @@ def run_single_pass(
     if not ok:
         return False, f"Boot healthcheck failed: {msg}"
 
-    # Layer 3 (targeted read-only smoke/repro)
     ok, msg = check_smoke_cmd(str(deploy_cfg.get("smoke_cmd") or ""))
     if not ok:
         return False, msg
 
-    # Layer 2 (runtime log sweep: original error + new collateral crash spike)
     logs = fetch_runtime_logs(cfg)
     if logs:
         sig = extract_error_signature(issue_title)
@@ -125,7 +103,6 @@ def run_single_pass(
         if not ok:
             return False, msg
 
-    # Layer 1 (alert-source exact-bug recurrence)
     if source == "sentry" and external_id:
         hits = check_sentry_recurrence(cfg, external_id, deployed_sha, since_iso)
         if hits > 0:
@@ -151,10 +128,8 @@ def count_prior_attempts(issue_data: dict[str, Any]) -> int:
     return highest
 
 
-def main() -> None:
+def run_verify_loop(issue_num: str, deployed_sha: str) -> int:
     cfg = load_config()
-    issue_num = os.environ["INCIDENT_ISSUE"].strip()
-    deployed_sha = os.environ["DEPLOYED_SHA"].strip()
     repo = os.environ.get("GITHUB_REPOSITORY", "")
     deploy_cfg = cfg.get("deploy", {})
     window_min = int(deploy_cfg.get("verify_window_minutes") or 15)
@@ -200,18 +175,20 @@ def main() -> None:
         print(f"[verify check #{checks}] ok={ok} reason={reason}", file=sys.stderr)
         if not ok:
             attempts = count_prior_attempts(issue_data)
-            max_attempts = int(cfg.get("agent", {}).get("max_fix_attempts") or 2)
+            max_attempts = int(cfg.get("policy", {}).get("max_fix_attempts") or 2)
             print("status=failed")
             print(f"reason={reason}")
             print(f"next_attempt={attempts + 1}")
             print(f"should_retry={'true' if attempts < max_attempts else 'false'}")
-            return
+            return 0
 
         remaining = deadline - time.monotonic()
         if mode != "active" or remaining <= 0:
             break
         time.sleep(min(poll_sec, remaining))
 
+    done_iso = dt.datetime.now(dt.timezone.utc).isoformat().replace("+00:00", "Z")
+    watermark = make_verified_marker(deployed_sha, done_iso)
     owner = get_owner(cfg)
     ping = f"@{owner} " if owner else ""
     username = cfg.get("notify", {}).get("username", "Agentic SRE")
@@ -219,30 +196,24 @@ def main() -> None:
     if mode == "active":
         note = (
             f"✅ {ping}**Verified in prod** (`{deployed_sha[:7]}`): "
-            f"0 regressions across {checks} check(s) ({mode_reason})."
+            f"0 regressions across {checks} check(s) ({mode_reason}).\n\n{watermark}"
         )
-        if auto_close:
-            note += " Auto-closing — will automatically reopen & retry if this bug ever recurs."
         gh("issue", "comment", issue_num, "--body", note)
         gh("issue", "edit", issue_num, "--add-label", "verified")
         if auto_close:
             gh("issue", "close", issue_num)
-        notify_all(f"**Incident #{issue_num}** ({repo})\n{note}", issue_url=issue_data.get("url") or "", repo=repo, username=username)
+        notify_all(f"**Incident #{issue_num}** ({repo})\n{note.splitlines()[0]}", issue_url=issue_data.get("url") or "", repo=repo, username=username)
         print("status=verified")
     else:
         note = (
-            f"🕒 **Deploy `{deployed_sha[:7]}` is healthy** (logs/boot clean), "
-            f"but this issue cannot be proven immediately ({mode_reason}). "
-            "Treating as fixed for now and auto-closing under `watching-recurrence` — "
-            "if it fires again in prod, Agentic SRE will automatically reopen and retry."
+            f"🕒 **Deploy `{deployed_sha[:7]}` is healthy** ({mode_reason}). "
+            "Treating as fixed for now under `watching-recurrence` and will automatically reopen if a newer error arrives.\n\n"
+            f"{watermark}"
         )
         gh("issue", "comment", issue_num, "--body", note)
         gh("issue", "edit", issue_num, "--add-label", "watching-recurrence")
         if auto_close:
             gh("issue", "close", issue_num)
-        notify_all(f"**Incident #{issue_num}** ({repo})\n{note}", issue_url=issue_data.get("url") or "", repo=repo, username=username)
+        notify_all(f"**Incident #{issue_num}** ({repo})\n{note.splitlines()[0]}", issue_url=issue_data.get("url") or "", repo=repo, username=username)
         print("status=watching")
-
-
-if __name__ == "__main__":
-    main()
+    return 0

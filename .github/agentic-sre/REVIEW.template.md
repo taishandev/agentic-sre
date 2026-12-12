@@ -10,7 +10,7 @@ Both humans and the fresh-context Review Agent enforce these rules on every PR. 
 - **Database migrations:** Schema changes require a reversible migration (or explicit safety note).
 - **Tests:** Every bug fix needs a regression test that fails without the fix. Never delete or skip existing tests to pass CI.
 - **Error handling:** Never swallow exceptions with empty/broad `catch` blocks just to silence alerts.
-- **Incidents:** Never put closing keywords (`Fixes #N`, `Closes PROJ-42`) before an incident or alert ID — use `Incident: #<n>`.
+- **Incidents:** Never put closing keywords (`Fixes #N`, `Fixes: #N`) before an incident or alert ID — use `Incident: #<n>`.
 
 ## Also check
 

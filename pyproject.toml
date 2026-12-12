@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "agentic-sre"
+version = "0.2.0"
+description = "100% GitHub-native, LLM-agnostic autonomous SRE loop (Fix -> Fresh Review -> Verification) for any model, stack, alert tool, and host."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.9"
+dependencies = []
+
+[project.optional-dependencies]
+litellm = ["litellm>=1.60.0"]
+
+[project.scripts]
+agentic-sre = "agentic_sre.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/taishandev/agentic-sre"
+Repository = "https://github.com/taishandev/agentic-sre"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+agentic_sre = [
+    "templates/workflows/*.yml",
+    "templates/prompts/*.md",
+    "templates/REVIEW.template.md",
+]

@@ -1,23 +1,32 @@
 {
-  "$schema_note": "Edit this file to wire Agentic SRE to any language, alert provider, deploy host, and notification channel.",
-  "agent": {
-    "provider": "claude",
-    "review_provider": "",
-    "model": "",
-    "custom_cmd": "",
+  "$schema_note": "Configure ANY agent/LLM per role (fix, review, verify). Runners: claude, antigravity, codex, openai-compat, litellm, deepseek, openrouter, gemini, openai, ollama, custom.",
+  "agents": {
+    "default": {
+      "runner": "claude",
+      "model": "",
+      "base_url": "",
+      "api_key_env": "",
+      "custom_cmd": "",
+      "max_turns": 50
+    },
+    "fix": {},
+    "review": {},
+    "verify": {
+      "max_turns": 20
+    }
+  },
+  "policy": {
     "max_fix_attempts": 2,
     "max_incidents_per_hour": 3,
-    "fix_max_turns": 60,
-    "review_max_turns": 45,
     "auto_merge": false,
     "auto_revise_on_review_block": true
   },
   "repo": {
     "default_branch": "main",
     "owner": "",
-    "setup_cmd": "echo 'Configure repo.setup_cmd in agentic-sre.json (e.g. npm ci, uv sync, cargo build)'",
+    "setup_cmd": "",
     "lint_cmd": "",
-    "test_cmd": "echo 'Configure repo.test_cmd in agentic-sre.json (e.g. npm test, pytest, go test ./...)'",
+    "test_cmd": "",
     "protected_paths": [
       ".github/",
       "agentic-sre.json"
@@ -25,6 +34,7 @@
   },
   "source": {
     "type": "generic",
+    "alert_prefixes": [],
     "sentry": {
       "org": "",
       "project": "",
@@ -42,6 +52,7 @@
     "environment": "production",
     "smoke_cmd": "",
     "log_cmd": "",
+    "ready_cmd": "",
     "healthcheck_url": "",
     "healthcheck_expected_status": 200,
     "verify_window_minutes": 15,

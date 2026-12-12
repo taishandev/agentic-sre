@@ -2,8 +2,7 @@
 #
 # Zero servers, zero webhooks, zero database. Set `source.type` to `sentry` or
 # `datadog` in `agentic-sre.json` and add the read-only secret.
-# If `source.type` is `generic` (using direct GitHub Issues or the Cloudflare
-# webhook worker), this workflow exits cleanly in <2 seconds.
+# Uses verified-watermark tracking so closed issues only reopen on genuinely NEW events.
 name: sre-poll
 
 on:
@@ -26,10 +25,14 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
-        with:
-          sparse-checkout: |
-            agentic-sre.json
-            .github/agentic-sre/scripts
+
+      - name: Install agentic-sre CLI
+        run: |
+          if [ -d src/agentic_sre ] && [ -f pyproject.toml ]; then
+            python3 -m pip install --quiet .
+          else
+            python3 -m pip install --quiet "git+https://github.com/taishandev/agentic-sre.git"
+          fi
 
       - name: Poll configured alert source
         env:
@@ -40,4 +43,4 @@ jobs:
           DD_API_KEY: ${{ secrets.DD_API_KEY }}
           DD_APP_KEY: ${{ secrets.DD_APP_KEY }}
           SRE_OWNER: ${{ vars.SRE_OWNER }}
-        run: python3 .github/agentic-sre/scripts/poll_incidents.py
+        run: agentic-sre poll
