@@ -2,6 +2,9 @@
   "$schema_note": "Edit this file to wire Agentic SRE to any language, alert provider, deploy host, and notification channel.",
   "agent": {
     "provider": "claude",
+    "review_provider": "",
+    "model": "",
+    "custom_cmd": "",
     "max_fix_attempts": 2,
     "max_incidents_per_hour": 3,
     "fix_max_turns": 60,

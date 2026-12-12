@@ -10,6 +10,9 @@ from typing import Any
 DEFAULT_CONFIG: dict[str, Any] = {
     "agent": {
         "provider": "claude",
+        "review_provider": "",
+        "model": "",
+        "custom_cmd": "",
         "max_fix_attempts": 2,
         "max_incidents_per_hour": 3,
         "fix_max_turns": 60,

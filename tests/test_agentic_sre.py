@@ -267,12 +267,20 @@ class TestDoctorAndZeroVendorReporter(unittest.TestCase):
         missing = doctor.evaluate_setup(cfg, set(), repo_root)
         statuses = {c["name"]: c["status"] for c in missing}
         self.assertEqual(statuses["Workflows installed"], "ok")
-        self.assertEqual(statuses["Agent auth secret"], "fail")
+        self.assertEqual(statuses["Agent auth (claude)"], "fail")
 
         complete = doctor.evaluate_setup(cfg, {"CLAUDE_CODE_OAUTH_TOKEN", "SRE_WORKFLOW_TOKEN", "DISCORD_WEBHOOK_URL"}, repo_root)
         statuses_ok = {c["name"]: c["status"] for c in complete}
-        self.assertEqual(statuses_ok["Agent auth secret"], "ok")
+        self.assertEqual(statuses_ok["Agent auth (claude)"], "ok")
         self.assertEqual(statuses_ok["Escalation channels"], "ok")
+
+        # Cross-provider: Antigravity Fix + Codex Review
+        cfg["agent"]["provider"] = "antigravity"
+        cfg["agent"]["review_provider"] = "codex"
+        cross_missing = doctor.evaluate_setup(cfg, {"GEMINI_API_KEY", "SRE_WORKFLOW_TOKEN"}, repo_root)
+        self.assertEqual({c["name"]: c["status"] for c in cross_missing}["Agent auth (antigravity/codex)"], "fail")
+        cross_ok = doctor.evaluate_setup(cfg, {"GEMINI_API_KEY", "OPENAI_API_KEY", "SRE_WORKFLOW_TOKEN"}, repo_root)
+        self.assertEqual({c["name"]: c["status"] for c in cross_ok}["Agent auth (antigravity/codex)"], "ok")
 
     def test_zero_vendor_reporter_fingerprint_stable(self) -> None:
         fp1 = github_error_reporter.fingerprint(ValueError("bad input"), "api/orders.py:42")

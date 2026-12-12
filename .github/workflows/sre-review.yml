@@ -37,6 +37,11 @@ jobs:
       - id: cfg
         name: Load agentic-sre.json
         run: |
+          PROV=$(jq -r '.agent.review_provider // ""' agentic-sre.json)
+          if [ -z "$PROV" ]; then PROV=$(jq -r '.agent.provider // "claude"' agentic-sre.json); fi
+          echo "provider=$PROV" >> "$GITHUB_OUTPUT"
+          echo "model=$(jq -r '.agent.model // ""' agentic-sre.json)" >> "$GITHUB_OUTPUT"
+          echo "custom_cmd=$(jq -r '.agent.custom_cmd // ""' agentic-sre.json)" >> "$GITHUB_OUTPUT"
           echo "max_turns=$(jq -r '.agent.review_max_turns // 45' agentic-sre.json)" >> "$GITHUB_OUTPUT"
           echo "max_attempts=$(jq -r '.agent.max_fix_attempts // 2' agentic-sre.json)" >> "$GITHUB_OUTPUT"
           echo "auto_revise=$(jq -r '.agent.auto_revise_on_review_block // true' agentic-sre.json)" >> "$GITHUB_OUTPUT"
@@ -76,7 +81,8 @@ jobs:
               json.dump({"mcpServers": servers}, fh)
           PY
 
-      - name: Run Fresh-Context Review Agent
+      - name: Run Fresh-Context Review Agent (Claude Code)
+        if: steps.cfg.outputs.provider == 'claude'
         uses: anthropics/claude-code-action@v1
         with:
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
@@ -95,6 +101,65 @@ jobs:
             --max-turns ${{ steps.cfg.outputs.max_turns }}
             --allowedTools "mcp__sentry,mcp__github_inline_comment__create_inline_comment,Read,Write,Glob,Grep,Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(gh pr view:*),Bash(gh pr diff:*),Bash(gh pr comment:*),Bash(gh issue view:*),Bash(gh issue comment:*)"
             --disallowedTools "mcp__sentry__update_issue"
+
+      - name: Run Fresh-Context Review Agent (Google Antigravity CLI)
+        if: steps.cfg.outputs.provider == 'antigravity'
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GH_TOKEN: ${{ github.token }}
+          AGY_MODEL: ${{ steps.cfg.outputs.model }}
+        run: |
+          curl -fsSL https://antigravity.google/cli/install.sh | bash
+          mkdir -p ~/.gemini/antigravity-cli
+          echo '{"modelProvider":"gemini"}' > ~/.gemini/antigravity-cli/settings.json
+          PROMPT=$(cat <<EOF
+          Read .github/agentic-sre/prompts/review.md and follow it strictly.
+          REPOSITORY: ${{ github.repository }}
+          PULL REQUEST: #${{ github.event.pull_request.number }}
+          BASE SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD SHA: ${{ github.event.pull_request.head.sha }}
+          VERDICT FILE: ${RUNNER_TEMP}/review-verdict.json
+          EOF
+          )
+          MODEL_ARGS=()
+          if [ -n "$AGY_MODEL" ]; then MODEL_ARGS=(--model "$AGY_MODEL"); fi
+          ~/.local/bin/agy -p "$PROMPT" --output-format json --print-timeout 20m --dangerously-skip-permissions "${MODEL_ARGS[@]}" | jq -r '.status, .response // .error'
+
+      - name: Run Fresh-Context Review Agent (OpenAI Codex)
+        if: steps.cfg.outputs.provider == 'codex'
+        uses: openai/codex-action@v1
+        env:
+          GH_TOKEN: ${{ github.token }}
+        with:
+          openai-api-key: ${{ secrets.OPENAI_API_KEY }}
+          sandbox: workspace-write
+          prompt: |
+            Read .github/agentic-sre/prompts/review.md and follow it strictly. Do not edit tracked repo files; only post PR/issue comments and write the JSON verdict to ${{ runner.temp }}/review-verdict.json.
+
+            REPOSITORY: ${{ github.repository }}
+            PULL REQUEST: #${{ github.event.pull_request.number }}
+            BASE SHA: ${{ github.event.pull_request.base.sha }}
+            HEAD SHA: ${{ github.event.pull_request.head.sha }}
+            VERDICT FILE: ${{ runner.temp }}/review-verdict.json
+
+      - name: Run Fresh-Context Review Agent (Custom CLI / Any LLM)
+        if: steps.cfg.outputs.provider == 'custom'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CUSTOM_API_KEY: ${{ secrets.CUSTOM_API_KEY }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          CUSTOM_CMD: ${{ steps.cfg.outputs.custom_cmd }}
+        run: |
+          cat <<EOF > "$RUNNER_TEMP/sre-prompt.md"
+          Read .github/agentic-sre/prompts/review.md and follow it strictly.
+          REPOSITORY: ${{ github.repository }}
+          PULL REQUEST: #${{ github.event.pull_request.number }}
+          BASE SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD SHA: ${{ github.event.pull_request.head.sha }}
+          VERDICT FILE: ${RUNNER_TEMP}/review-verdict.json
+          EOF
+          export SRE_PROMPT_FILE="$RUNNER_TEMP/sre-prompt.md"
+          bash -c "$CUSTOM_CMD"
 
       - name: Gate on verdict & optional Review -> Fix auto-loop
         env:

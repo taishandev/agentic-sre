@@ -50,10 +50,14 @@ Ask ONE short, grouped round of questions covering only the missing pieces:
      - Discord: *Server Settings -> Integrations -> Webhooks -> New Webhook -> Copy URL*
      - Slack: *api.slack.com/apps -> Create App -> Incoming Webhooks -> Copy URL*
      - PagerDuty: *Service -> Integrations -> Events API v2 -> Integration Key*
-5. **Claude GitHub App & Auth:**
-   - Remind them to install the **Claude GitHub App** on this repo (`https://github.com/apps/claude`) — required for `claude-code-action` and so PRs opened by Fix Agent automatically trigger `sre-review.yml`.
-   - Auth choice: **Claude Pro/Max subscription (`claude setup-token` -> `CLAUDE_CODE_OAUTH_TOKEN`)** OR **Anthropic API key (`ANTHROPIC_API_KEY`)**.
-   - Explain `SRE_WORKFLOW_TOKEN`: because GitHub blocks default `GITHUB_TOKEN` from triggering other workflows, a fine-grained PAT (`actions: write`, `issues: write`, `pull_requests: write`) is required for `sre-poll`, Review->Fix, and Verify->Fix auto-loops.
+5. **Agent Provider & Auth (100% LLM-Agnostic):**
+   - Ask which provider they want running in GitHub Actions:
+     - **`claude`** — Claude Code (`CLAUDE_CODE_OAUTH_TOKEN` from `claude setup-token` for Claude subscription OR `ANTHROPIC_API_KEY`; install `https://github.com/apps/claude`).
+     - **`antigravity`** — Google Antigravity CLI (`agy -p`, requires `GEMINI_API_KEY` from Google AI Studio; optional `agent.model` slug like `gemini-4-neon-high`).
+     - **`codex`** — OpenAI Codex (`openai/codex-action@v1`, requires `OPENAI_API_KEY`).
+     - **`custom`** — Any CLI agent (`opencode`, `aider`, OpenRouter, local/self-hosted model) via `agent.custom_cmd` reading `$SRE_PROMPT_FILE`.
+   - Ask if they want a **different** `agent.review_provider` for cross-model adversarial review (optional).
+   - Explain `SRE_WORKFLOW_TOKEN`: fine-grained PAT (`actions: write`, `issues: write`, `pull_requests: write`) required for polling and Review->Fix / Verify->Fix auto-loops (since GitHub blocks default `GITHUB_TOKEN` from triggering other workflows).
 6. **Post-Deploy Verification Strategy (Zero Fake Green Checkmarks):**
    - Ask if they have a **read-only smoke command (`deploy.smoke_cmd`)** or **runtime log command (`deploy.log_cmd`)** (e.g. Render/Vercel/Fly logs) + optional boot `healthcheck_url`.
    - Explain clearly: frequent bugs get actively verified; rare/scheduled bugs (e.g. runs every Thursday) get deploy/log checked and **auto-closed under `watching-recurrence`** ("assumed fixed unless it comes back" -> automatically reopens and retries Fix Agent if it ever recurs).

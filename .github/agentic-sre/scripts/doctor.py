@@ -73,13 +73,18 @@ def evaluate_setup(
                 }
             )
 
-    checks.append(
-        {
-            "name": "Claude GitHub App",
-            "status": "warn",
-            "detail": "confirm https://github.com/apps/claude is installed on this repo (required for PRs opened by Fix Agent to trigger sre-review.yml)",
-        }
-    )
+    provider = str(cfg.get("agent", {}).get("provider") or "claude").lower()
+    review_provider = str(cfg.get("agent", {}).get("review_provider") or provider).lower()
+    active_providers = {provider, review_provider}
+
+    if "claude" in active_providers:
+        checks.append(
+            {
+                "name": "Claude GitHub App",
+                "status": "warn",
+                "detail": "confirm https://github.com/apps/claude is installed on this repo (required for Claude Code PRs to trigger sre-review.yml)",
+            }
+        )
 
     test_cmd = (cfg.get("repo", {}).get("test_cmd") or "").strip()
     checks.append(
@@ -93,14 +98,22 @@ def evaluate_setup(
     if secret_names is None:
         checks.append({"name": "GitHub secrets", "status": "warn", "detail": "could not inspect repo secrets (run inside an authed GitHub repo)"})
     else:
-        has_llm = "CLAUDE_CODE_OAUTH_TOKEN" in secret_names or "ANTHROPIC_API_KEY" in secret_names
+        missing_auth: list[str] = []
+        if "claude" in active_providers and not ({"CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY"} & secret_names):
+            missing_auth.append("CLAUDE_CODE_OAUTH_TOKEN (or ANTHROPIC_API_KEY)")
+        if "antigravity" in active_providers and "GEMINI_API_KEY" not in secret_names:
+            missing_auth.append("GEMINI_API_KEY")
+        if "codex" in active_providers and "OPENAI_API_KEY" not in secret_names:
+            missing_auth.append("OPENAI_API_KEY")
+        if "custom" in active_providers and not (cfg.get("agent", {}).get("custom_cmd") or "").strip():
+            missing_auth.append("agent.custom_cmd in agentic-sre.json")
         checks.append(
             {
-                "name": "Agent auth secret",
-                "status": "ok" if has_llm else "fail",
-                "detail": "CLAUDE_CODE_OAUTH_TOKEN or ANTHROPIC_API_KEY set"
-                if has_llm
-                else "missing! Run `claude setup-token` then `gh secret set CLAUDE_CODE_OAUTH_TOKEN`",
+                "name": f"Agent auth ({'/'.join(sorted(active_providers))})",
+                "status": "ok" if not missing_auth else "fail",
+                "detail": "all configured provider secrets present"
+                if not missing_auth
+                else f"missing: {', '.join(missing_auth)}",
             }
         )
         has_loop_tok = "SRE_WORKFLOW_TOKEN" in secret_names

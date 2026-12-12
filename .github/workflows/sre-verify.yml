@@ -129,8 +129,16 @@ jobs:
               json.dump({"mcpServers": servers}, fh)
           PY
 
-      - name: Wake Verification Agent to analyze failure
+      - id: cfg
+        name: Load agent provider
         if: steps.poll.outputs.status == 'failed'
+        run: |
+          echo "provider=$(jq -r '.agent.provider // "claude"' agentic-sre.json)" >> "$GITHUB_OUTPUT"
+          echo "model=$(jq -r '.agent.model // ""' agentic-sre.json)" >> "$GITHUB_OUTPUT"
+          echo "custom_cmd=$(jq -r '.agent.custom_cmd // ""' agentic-sre.json)" >> "$GITHUB_OUTPUT"
+
+      - name: Wake Verification Agent (Claude Code)
+        if: steps.poll.outputs.status == 'failed' && steps.cfg.outputs.provider == 'claude'
         uses: anthropics/claude-code-action@v1
         with:
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
@@ -151,6 +159,74 @@ jobs:
             --max-turns 20
             --allowedTools "mcp__sentry,Read,Glob,Grep,Bash(gh issue view:*),Bash(gh issue comment:*),Bash(gh issue edit:*),Bash(gh pr view:*)"
             --disallowedTools "mcp__sentry__update_issue"
+
+      - name: Wake Verification Agent (Google Antigravity CLI)
+        if: steps.poll.outputs.status == 'failed' && steps.cfg.outputs.provider == 'antigravity'
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GH_TOKEN: ${{ github.token }}
+          AGY_MODEL: ${{ steps.cfg.outputs.model }}
+        run: |
+          curl -fsSL https://antigravity.google/cli/install.sh | bash
+          mkdir -p ~/.gemini/antigravity-cli
+          echo '{"modelProvider":"gemini"}' > ~/.gemini/antigravity-cli/settings.json
+          PROMPT=$(cat <<EOF
+          Read .github/agentic-sre/prompts/verify.md and follow it strictly.
+          REPOSITORY: ${{ github.repository }}
+          INCIDENT ISSUE: #${{ matrix.incident.issue }}
+          FIX PR: #${{ matrix.incident.pr }}
+          DEPLOYED_SHA: ${{ needs.match.outputs.sha }}
+          FAILURE_REASON: ${{ steps.poll.outputs.reason }}
+          NEXT_ATTEMPT: ${{ steps.poll.outputs.next_attempt }}
+          SHOULD_RETRY: ${{ steps.poll.outputs.should_retry }}
+          OWNER: ${{ vars.SRE_OWNER }}
+          EOF
+          )
+          MODEL_ARGS=()
+          if [ -n "$AGY_MODEL" ]; then MODEL_ARGS=(--model "$AGY_MODEL"); fi
+          ~/.local/bin/agy -p "$PROMPT" --output-format json --print-timeout 15m --dangerously-skip-permissions "${MODEL_ARGS[@]}" | jq -r '.status, .response // .error'
+
+      - name: Wake Verification Agent (OpenAI Codex)
+        if: steps.poll.outputs.status == 'failed' && steps.cfg.outputs.provider == 'codex'
+        uses: openai/codex-action@v1
+        env:
+          GH_TOKEN: ${{ github.token }}
+        with:
+          openai-api-key: ${{ secrets.OPENAI_API_KEY }}
+          sandbox: read-only
+          prompt: |
+            Read .github/agentic-sre/prompts/verify.md and follow it strictly.
+
+            REPOSITORY: ${{ github.repository }}
+            INCIDENT ISSUE: #${{ matrix.incident.issue }}
+            FIX PR: #${{ matrix.incident.pr }}
+            DEPLOYED_SHA: ${{ needs.match.outputs.sha }}
+            FAILURE_REASON: ${{ steps.poll.outputs.reason }}
+            NEXT_ATTEMPT: ${{ steps.poll.outputs.next_attempt }}
+            SHOULD_RETRY: ${{ steps.poll.outputs.should_retry }}
+            OWNER: ${{ vars.SRE_OWNER }}
+
+      - name: Wake Verification Agent (Custom CLI / Any LLM)
+        if: steps.poll.outputs.status == 'failed' && steps.cfg.outputs.provider == 'custom'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CUSTOM_API_KEY: ${{ secrets.CUSTOM_API_KEY }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          CUSTOM_CMD: ${{ steps.cfg.outputs.custom_cmd }}
+        run: |
+          cat <<EOF > "$RUNNER_TEMP/sre-prompt.md"
+          Read .github/agentic-sre/prompts/verify.md and follow it strictly.
+          REPOSITORY: ${{ github.repository }}
+          INCIDENT ISSUE: #${{ matrix.incident.issue }}
+          FIX PR: #${{ matrix.incident.pr }}
+          DEPLOYED_SHA: ${{ needs.match.outputs.sha }}
+          FAILURE_REASON: ${{ steps.poll.outputs.reason }}
+          NEXT_ATTEMPT: ${{ steps.poll.outputs.next_attempt }}
+          SHOULD_RETRY: ${{ steps.poll.outputs.should_retry }}
+          OWNER: ${{ vars.SRE_OWNER }}
+          EOF
+          export SRE_PROMPT_FILE="$RUNNER_TEMP/sre-prompt.md"
+          bash -c "$CUSTOM_CMD"
 
       - name: Loop back to Fix Agent (or escalate)
         if: steps.poll.outputs.status == 'failed'

@@ -206,6 +206,8 @@ def install(
     target: Path,
     *,
     owner: str = "",
+    provider: str = "claude",
+    review_provider: str = "",
     source: str = "",
     trigger: str = "",
     healthcheck_url: str = "",
@@ -231,7 +233,10 @@ def install(
 
     cfg: dict[str, Any] = {
         "agent": {
-            "provider": "claude",
+            "provider": provider or "claude",
+            "review_provider": review_provider,
+            "model": "",
+            "custom_cmd": "",
             "max_fix_attempts": 2,
             "max_incidents_per_hour": 3,
             "fix_max_turns": 60,
@@ -304,6 +309,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Install Agentic SRE into a repository.")
     parser.add_argument("--target", default=".", help="Target repository directory (default: .)")
     parser.add_argument("--owner", default="", help="GitHub login to mention on escalations")
+    parser.add_argument("--provider", default="claude", choices=["claude", "antigravity", "codex", "custom"], help="Agent provider in CI")
+    parser.add_argument("--review-provider", default="", choices=["", "claude", "antigravity", "codex", "custom"], help="Optional separate provider for fresh review")
     parser.add_argument("--source", default="", choices=["", "generic", "sentry", "datadog"], help="Alert source type")
     parser.add_argument("--trigger", default="", choices=["", "deployment_status", "push"], help="Deploy verify trigger")
     parser.add_argument("--healthcheck-url", default="", help="Optional production boot healthcheck URL")
@@ -314,6 +321,8 @@ def main() -> None:
     summary = install(
         Path(args.target),
         owner=args.owner,
+        provider=args.provider,
+        review_provider=args.review_provider,
         source=args.source,
         trigger=args.trigger,
         healthcheck_url=args.healthcheck_url,
@@ -324,14 +333,20 @@ def main() -> None:
     if summary["existing_overlapping_workflows"]:
         print("\n⚠️  Existing overlapping workflows detected:", ", ".join(summary["existing_overlapping_workflows"]))
         print("   Avoid double-triggering: migrate/remove them on a PR branch or re-run with --skip.")
-    print("\nNext steps:")
-    print("  1. Install the Claude GitHub App on this repo: https://github.com/apps/claude")
-    print("  2. Set GitHub repo secrets:")
-    print("     gh secret set CLAUDE_CODE_OAUTH_TOKEN   # from `claude setup-token` (or ANTHROPIC_API_KEY)")
-    print("     gh secret set SRE_WORKFLOW_TOKEN        # fine-grained PAT (actions/issues/pull_requests: write) — required for polling & Review/Verify auto-loops")
-    print("     gh secret set SLACK_WEBHOOK_URL         # or DISCORD_WEBHOOK_URL / PAGERDUTY_ROUTING_KEY")
+    print("\nNext steps (set GitHub repo secrets for your chosen provider):")
+    if args.provider == "claude" or args.review_provider == "claude":
+        print("  - Install Claude GitHub App: https://github.com/apps/claude")
+        print("  - gh secret set CLAUDE_CODE_OAUTH_TOKEN   # from `claude setup-token` (or ANTHROPIC_API_KEY)")
+    if args.provider == "antigravity" or args.review_provider == "antigravity":
+        print("  - gh secret set GEMINI_API_KEY            # Google AI Studio key for headless `agy` CLI")
+    if args.provider == "codex" or args.review_provider == "codex":
+        print("  - gh secret set OPENAI_API_KEY            # for `openai/codex-action@v1`")
+    if args.provider == "custom" or args.review_provider == "custom":
+        print("  - Set `agent.custom_cmd` in agentic-sre.json + gh secret set OPENROUTER_API_KEY (or CUSTOM_API_KEY)")
+    print("  - gh secret set SRE_WORKFLOW_TOKEN        # fine-grained PAT (actions/issues/pull_requests: write) — required for polling & auto-loops")
+    print("  - gh secret set SLACK_WEBHOOK_URL         # or DISCORD_WEBHOOK_URL / PAGERDUTY_ROUTING_KEY")
     if summary["source"] == "sentry":
-        print("     gh secret set SENTRY_READ_TOKEN         # read-only Sentry token")
+        print("  - gh secret set SENTRY_READ_TOKEN         # read-only Sentry token")
 
 
 if __name__ == "__main__":

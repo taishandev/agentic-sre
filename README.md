@@ -1,6 +1,6 @@
 # Agentic SRE
 
-Drop an autonomous, **100% GitHub-native** SRE loop into any repo in minutes. Works with **any language**, **any alert tool** (or none at all), and **any hosting provider**.
+Drop an autonomous, **100% GitHub-native** SRE loop into any repo in minutes. Works with **any LLM/agent provider** (**Claude Code**, **Google Antigravity CLI**, **OpenAI Codex**, or **any custom CLI / OpenRouter**), **any language**, **any alert tool** (or none at all), and **any hosting provider**.
 
 ![Agentic SRE](./assets/agentic-sre-diagram.jpg)
 
@@ -45,14 +45,21 @@ Your agent reads [`AGENT_SETUP.md`](./AGENT_SETUP.md) / [`SKILL.md`](./skills/ag
 
 ---
 
-## Prerequisites & GitHub Secrets
+## Supported Agent Providers (100% LLM-Agnostic)
 
-1. Install the **Claude GitHub App** on your repo: https://github.com/apps/claude *(required for Fix Agent PRs to trigger `sre-review.yml`)*.
-2. Set your repo secrets (`gh secret set` or Settings -> Secrets -> Actions):
+Pick any provider in `agentic-sre.json` (`agent.provider`), and optionally set a **different** `agent.review_provider` for true cross-model adversarial review (e.g. Antigravity writes the fix -> Claude or Codex reviews it):
+
+| `agent.provider` | Runs via | Required GitHub Secret |
+| :--- | :--- | :--- |
+| **`claude`** | `anthropics/claude-code-action@v1` *(install [Claude GitHub App](https://github.com/apps/claude))* | `CLAUDE_CODE_OAUTH_TOKEN` *(Claude subscription via `claude setup-token`)* **or** `ANTHROPIC_API_KEY` |
+| **`antigravity`** | Official headless Google Antigravity CLI (`agy -p`) | `GEMINI_API_KEY` *(Google AI Studio — optional `agent.model` slug, e.g. `gemini-4-neon-high`)* |
+| **`codex`** | Official `openai/codex-action@v1` | `OPENAI_API_KEY` |
+| **`custom`** | Any CLI agent (`opencode`, `aider`, `gemini`, Ollama, OpenRouter) via `agent.custom_cmd` (`$SRE_PROMPT_FILE`) | `OPENROUTER_API_KEY` or `CUSTOM_API_KEY` |
+
+### Other GitHub Secrets
 
 | Secret | Required? | What it powers |
 | :--- | :--- | :--- |
-| `CLAUDE_CODE_OAUTH_TOKEN` *(or `ANTHROPIC_API_KEY`)* | **Yes** | Runs Fix / Review / Verify agents (`claude setup-token` uses your Claude subscription) |
 | `SRE_WORKFLOW_TOKEN` | **Yes** *(for polling & auto-loops)* | Fine-grained PAT (`actions: write`, `issues: write`, `pull_requests: write`) — GitHub blocks default `GITHUB_TOKEN` from chaining workflows |
 | `SLACK_WEBHOOK_URL` / `DISCORD_WEBHOOK_URL` / `PAGERDUTY_ROUTING_KEY` | Optional (any/all) | Mirrors incident updates and pages humans on `needs-human` |
 | `SENTRY_READ_TOKEN` *(or `DD_API_KEY` + `DD_APP_KEY`)* | Optional | Read-only alert polling + Sentry MCP + post-deploy recurrence check |
