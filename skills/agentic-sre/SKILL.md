@@ -38,9 +38,10 @@ Ask ONE short, grouped round of questions covering only the missing pieces:
    - **If NONE was detected:**
      - **Option A — Full Sentry Instrumentation (Recommended, 2 min):** Install & wire the Sentry SDK for their exact stack (`@sentry/nextjs`, `@sentry/node`, `sentry-sdk[fastapi/django/celery]`, `sentry-go`, `sentry` Rust crate) covering ALL 4 production essentials:
        1. **`release = git SHA` + `environment = production`** (reads `VERCEL_GIT_COMMIT_SHA`, `RENDER_GIT_COMMIT`, `FLY_IMAGE_REF`, `GITHUB_SHA`, or `GIT_SHA`) so Fix & Verification agents know which deploy broke/fixed the error.
-       2. **Web routes AND background workers / queues / cron jobs** — wrap entrypoints, async tasks, and scheduled jobs so silent job failures never go unseen.
-       3. **Noise filtering (`before_send` / `ignore_errors`) + secret scrubbing** — drop expected 4xx / client validation / bot-scanner noise and strip auth headers/tokens so alerts only fire on real broken prod behavior.
-       4. **Alert rule + read-only token:** guide them to create 1 alert rule for unresolved/regressed prod errors (and add `SENTRY_READ_TOKEN` for Sentry MCP + polling).
+       2. **Unhandled errors everywhere (frontend, backend, workers, crons)** — wire error boundaries on frontend, global exception handlers on backend, and wrappers on async tasks/scheduled jobs so silent failures never go unseen.
+       3. **Holistic health checks & key latency metrics** — if they only have a dummy `200 OK` `/health` route (or none), offer to wire a real readiness check (DB ping, queue/cache reachability, latency check) that `deploy.smoke_cmd` / `healthcheck_url` can actually verify.
+       4. **Noise filtering (`before_send` / `ignore_errors`) + secret scrubbing** — drop expected 4xx / client validation / bot-scanner noise and strip auth headers/tokens so alerts only fire on real broken prod behavior.
+       5. **Alert rule + read-only token:** guide them to create 1 alert rule for unresolved/regressed prod errors (and add `SENTRY_READ_TOKEN` for Sentry MCP + polling).
      - **Option B — Zero-Vendor Built-in Reporter (0 external accounts):** Drop in `snippets/github_error_reporter.py` or `snippets/github-error-reporter.ts` into their global error handler + worker wrappers.
      - **Option C — Existing tool / manual:** Point any alert tool's "Open GitHub Issue" action at their repo with label `incident`.
    - **If Sentry / Datadog / monitoring IS already installed:** Audit it silently and flag any of the 4 gaps that starve SRE agents — missing `release` git SHA, uncovered background workers/crons, noisy 4xx alerts without `before_send` filtering, or missing `SENTRY_READ_TOKEN` / MCP context — and offer to patch them cleanly on a PR!
