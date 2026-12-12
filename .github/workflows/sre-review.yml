@@ -1,0 +1,141 @@
+# Stage 3: Agentic SRE — Fresh-Context Review Agent
+#
+# Runs independently on EVERY non-draft pull request with zero shared memory
+# from the Fix Agent. Enforces:
+#   1. Deterministic guardrails (no auto-closing keywords, no protected paths on SRE branches)
+#   2. Independent root-cause verification + strict JSON verdict gate
+#   3. Optional Review -> Fix auto-loop when an incident PR is blocked
+#   4. Optional opt-in auto-merge (disabled by default)
+name: sre-review
+
+on:
+  pull_request:
+    types: [opened, synchronize, ready_for_review, reopened]
+
+permissions:
+  contents: read
+  pull-requests: write
+  issues: write
+  actions: write
+  id-token: write
+
+concurrency:
+  group: sre-review-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  review:
+    name: sre-review
+    if: github.event.pull_request.draft == false && github.actor != 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - id: cfg
+        name: Load agentic-sre.json
+        run: |
+          echo "max_turns=$(jq -r '.agent.review_max_turns // 45' agentic-sre.json)" >> "$GITHUB_OUTPUT"
+          echo "max_attempts=$(jq -r '.agent.max_fix_attempts // 2' agentic-sre.json)" >> "$GITHUB_OUTPUT"
+          echo "auto_revise=$(jq -r '.agent.auto_revise_on_review_block // true' agentic-sre.json)" >> "$GITHUB_OUTPUT"
+          echo "auto_merge=$(jq -r '.agent.auto_merge // false' agentic-sre.json)" >> "$GITHUB_OUTPUT"
+          echo "protected=$(jq -r '(.repo.protected_paths // [".github/", "agentic-sre.json"]) | join(",")' agentic-sre.json)" >> "$GITHUB_OUTPUT"
+
+      - name: Deterministic guardrails (auto-close phrasing + protected paths)
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PROTECTED: ${{ steps.cfg.outputs.protected }}
+        run: |
+          printf '%s\n%s\n' "$PR_TITLE" "$PR_BODY" | python3 .github/agentic-sre/scripts/guardrails.py check-closing
+          if [[ "$HEAD_REF" == sre/incident-* ]]; then
+            git diff --name-only "$BASE_SHA" "$HEAD_SHA" | python3 .github/agentic-sre/scripts/guardrails.py check-paths "$PROTECTED"
+          fi
+
+      - name: Build optional MCP config (read-only)
+        env:
+          SENTRY_READ_TOKEN: ${{ secrets.SENTRY_READ_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import json, os
+          cfg = json.load(open("agentic-sre.json"))
+          servers = dict(cfg.get("mcp_servers") or {})
+          sentry_tok = (os.environ.get("SENTRY_READ_TOKEN") or "").strip()
+          if sentry_tok and "sentry" not in servers:
+              servers["sentry"] = {
+                  "command": "npx",
+                  "args": ["-y", "@sentry/mcp-server@latest"],
+                  "env": {"SENTRY_ACCESS_TOKEN": sentry_tok},
+              }
+          with open(os.path.join(os.environ["RUNNER_TEMP"], "mcp.json"), "w") as fh:
+              json.dump({"mcpServers": servers}, fh)
+          PY
+
+      - name: Run Fresh-Context Review Agent
+        uses: anthropics/claude-code-action@v1
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          allowed_bots: claude
+          prompt: |
+            Read .github/agentic-sre/prompts/review.md and follow it strictly.
+
+            REPOSITORY: ${{ github.repository }}
+            PULL REQUEST: #${{ github.event.pull_request.number }}
+            BASE SHA: ${{ github.event.pull_request.base.sha }}
+            HEAD SHA: ${{ github.event.pull_request.head.sha }}
+            VERDICT FILE: ${{ runner.temp }}/review-verdict.json
+          claude_args: >-
+            --mcp-config ${{ runner.temp }}/mcp.json
+            --max-turns ${{ steps.cfg.outputs.max_turns }}
+            --allowedTools "mcp__sentry,mcp__github_inline_comment__create_inline_comment,Read,Write,Glob,Grep,Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(gh pr view:*),Bash(gh pr diff:*),Bash(gh pr comment:*),Bash(gh issue view:*),Bash(gh issue comment:*)"
+            --disallowedTools "mcp__sentry__update_issue"
+
+      - name: Gate on verdict & optional Review -> Fix auto-loop
+        env:
+          VERDICT_FILE: ${{ runner.temp }}/review-verdict.json
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_NUM: ${{ github.event.pull_request.number }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+          AUTO_REVISE: ${{ steps.cfg.outputs.auto_revise }}
+          AUTO_MERGE: ${{ steps.cfg.outputs.auto_merge }}
+          MAX_ATTEMPTS: ${{ steps.cfg.outputs.max_attempts }}
+          GH_TOKEN: ${{ secrets.SRE_WORKFLOW_TOKEN || github.token }}
+        run: |
+          if [ ! -f "$VERDICT_FILE" ]; then
+            if git diff --name-only "$BASE_SHA" "$HEAD_SHA" | grep -qx '.github/workflows/sre-review.yml'; then
+              echo "::warning::PR edits sre-review.yml; review manually."
+              exit 0
+            fi
+            echo "::error::Review Agent did not write a verdict file."
+            exit 1
+          fi
+
+          if python3 .github/agentic-sre/scripts/guardrails.py check-verdict "$VERDICT_FILE"; then
+            if [ "$AUTO_MERGE" = "true" ]; then
+              gh pr merge "$PR_NUM" --auto --squash || true
+            fi
+            exit 0
+          fi
+
+          # Verdict was "block" — optionally loop back to Fix Agent on incident PRs
+          if [ "$AUTO_REVISE" = "true" ]; then
+            INCIDENT=$(python3 -c 'import os, sys; sys.path.insert(0, ".github/agentic-sre/scripts"); from guardrails import extract_incident_numbers; nums = extract_incident_numbers(os.environ.get("PR_BODY", "")); print(nums[0] if nums else "")')
+            if [ -n "$INCIDENT" ]; then
+              ATTEMPTS=$(gh issue view "$INCIDENT" --json labels -q '[.labels[].name | select(startswith("attempt-")) | ltrimstr("attempt-") | tonumber] | max // 1')
+              NEXT=$((ATTEMPTS + 1))
+              if [ "$NEXT" -le "$MAX_ATTEMPTS" ]; then
+                echo "Review blocked PR #$PR_NUM — looping back to Fix Agent (attempt $NEXT)..."
+                gh workflow run sre-fix.yml -f issue="$INCIDENT" -f attempt="$NEXT" -f reason=review_blocked -f pr_number="$PR_NUM" || true
+              else
+                gh issue edit "$INCIDENT" --add-label needs-human || true
+              fi
+            fi
+          fi
+          exit 1

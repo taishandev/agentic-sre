@@ -1,0 +1,135 @@
+# Stage 2: Agentic SRE — Fix Agent
+#
+# Triggers automatically when:
+#   - Any GitHub issue is labeled `incident` (works with ANY alert tool's GitHub integration)
+#   - Dispatched by `sre-poll.yml`, the optional Cloudflare Webhook Worker,
+#     `sre-review.yml` (on review block), or `sre-verify.yml` (on prod recurrence)
+#   - Run manually: `gh workflow run sre-fix.yml -f issue=<number>`
+#
+# Billing: works with EITHER `CLAUDE_CODE_OAUTH_TOKEN` (Claude Pro/Max subscription)
+# OR `ANTHROPIC_API_KEY`.
+name: sre-fix
+
+on:
+  issues:
+    types: [labeled]
+  workflow_dispatch:
+    inputs:
+      issue:
+        description: Incident issue number
+        required: true
+      attempt:
+        description: Attempt number
+        required: false
+        default: "1"
+      reason:
+        description: new | regressed | recurring | review_blocked | manual
+        required: false
+        default: manual
+      pr_number:
+        description: Existing PR number (when reason=review_blocked)
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+  id-token: write
+  actions: read
+
+concurrency:
+  group: sre-fix-${{ inputs.issue || github.event.issue.number }}
+  cancel-in-progress: false
+
+jobs:
+  fix:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (
+        github.event.label.name == 'incident' &&
+        !contains(github.event.issue.labels.*.name, 'agent-fix') &&
+        !contains(github.event.issue.labels.*.name, 'needs-human') &&
+        !contains(github.event.issue.labels.*.name, 'fix-deployed')
+      )
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      ISSUE_NUM: ${{ inputs.issue || github.event.issue.number }}
+      ATTEMPT: ${{ inputs.attempt || '1' }}
+      REASON: ${{ inputs.reason || 'new' }}
+      PR_NUMBER: ${{ inputs.pr_number || '' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - id: cfg
+        name: Load agentic-sre.json
+        run: |
+          echo "setup_cmd=$(jq -r '.repo.setup_cmd // ""' agentic-sre.json)" >> "$GITHUB_OUTPUT"
+          echo "lint_cmd=$(jq -r '.repo.lint_cmd // ""' agentic-sre.json)" >> "$GITHUB_OUTPUT"
+          echo "test_cmd=$(jq -r '.repo.test_cmd // ""' agentic-sre.json)" >> "$GITHUB_OUTPUT"
+          echo "owner=$(jq -r '.repo.owner // ""' agentic-sre.json)" >> "$GITHUB_OUTPUT"
+          echo "max_turns=$(jq -r '.agent.fix_max_turns // 60' agentic-sre.json)" >> "$GITHUB_OUTPUT"
+
+      - name: Mark issue as agent-fix
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh issue edit "$ISSUE_NUM" --add-label agent-fix || true
+
+      - name: Run repo setup command
+        if: steps.cfg.outputs.setup_cmd != ''
+        run: ${{ steps.cfg.outputs.setup_cmd }}
+
+      - name: Configure git commit identity
+        run: |
+          git config user.name "agentic-sre[bot]"
+          git config user.email "agentic-sre[bot]@users.noreply.github.com"
+
+      - name: Build optional MCP config (Sentry / custom read-only MCPs)
+        env:
+          SENTRY_READ_TOKEN: ${{ secrets.SENTRY_READ_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import json, os
+          cfg = json.load(open("agentic-sre.json"))
+          servers = dict(cfg.get("mcp_servers") or {})
+          sentry_tok = (os.environ.get("SENTRY_READ_TOKEN") or "").strip()
+          if sentry_tok and "sentry" not in servers:
+              servers["sentry"] = {
+                  "command": "npx",
+                  "args": ["-y", "@sentry/mcp-server@latest"],
+                  "env": {"SENTRY_ACCESS_TOKEN": sentry_tok},
+              }
+          with open(os.path.join(os.environ["RUNNER_TEMP"], "mcp.json"), "w") as fh:
+              json.dump({"mcpServers": servers}, fh)
+          PY
+
+      - name: Gather recent deploy & runtime context (read-only)
+        env:
+          RENDER_API_KEY: ${{ secrets.RENDER_API_KEY }}
+          RENDER_SERVICE_ID: ${{ vars.RENDER_SERVICE_ID }}
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+          VERCEL_PROJECT_ID: ${{ vars.VERCEL_PROJECT_ID }}
+        run: python3 .github/agentic-sre/scripts/fetch_logs.py > "$RUNNER_TEMP/deploy-context.md" || true
+
+      - name: Run Fix Agent
+        uses: anthropics/claude-code-action@v1
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          prompt: |
+            Read .github/agentic-sre/prompts/fix.md, agentic-sre.json, and ${{ runner.temp }}/deploy-context.md, and follow them strictly.
+
+            REPOSITORY: ${{ github.repository }}
+            INCIDENT ISSUE: #${{ env.ISSUE_NUM }}
+            ATTEMPT: ${{ env.ATTEMPT }}
+            REASON: ${{ env.REASON }}
+            EXISTING PR (if review_blocked): ${{ env.PR_NUMBER }}
+            OWNER (GitHub login): ${{ vars.SRE_OWNER || steps.cfg.outputs.owner }}
+          claude_args: >-
+            --mcp-config ${{ runner.temp }}/mcp.json
+            --max-turns ${{ steps.cfg.outputs.max_turns }}
+            --allowedTools "mcp__sentry,Read,Edit,Write,Glob,Grep,Bash(git:*),Bash(gh issue view:*),Bash(gh issue comment:*),Bash(gh issue edit:*),Bash(gh pr create:*),Bash(gh pr list:*),Bash(gh pr view:*),Bash(gh api:*),Bash(npm:*),Bash(pnpm:*),Bash(yarn:*),Bash(bun:*),Bash(pytest:*),Bash(uv:*),Bash(python3:*),Bash(.venv/bin/*),Bash(make:*),Bash(go:*),Bash(cargo:*)"
+            --disallowedTools "mcp__sentry__update_issue"

@@ -1,0 +1,17 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "agentic-sre-webhook",
+  "main": "worker.js",
+  "compatibility_date": "2026-12-11",
+  "observability": {
+    "enabled": true,
+    "traces": {
+      "enabled": true
+    }
+  },
+  "vars": {
+    "GITHUB_REPO": "your-org/your-repo",
+    "DEFAULT_BRANCH": "main",
+    "MAX_INCIDENTS_PER_HOUR": "3"
+  }
+}

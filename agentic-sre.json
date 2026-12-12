@@ -1,0 +1,53 @@
+{
+  "$schema_note": "Edit this file to wire Agentic SRE to any language, alert provider, deploy host, and notification channel.",
+  "agent": {
+    "provider": "claude",
+    "max_fix_attempts": 2,
+    "max_incidents_per_hour": 3,
+    "fix_max_turns": 60,
+    "review_max_turns": 45,
+    "auto_merge": false,
+    "auto_revise_on_review_block": true
+  },
+  "repo": {
+    "default_branch": "main",
+    "owner": "",
+    "setup_cmd": "echo 'Configure repo.setup_cmd in agentic-sre.json (e.g. npm ci, uv sync, cargo build)'",
+    "lint_cmd": "",
+    "test_cmd": "echo 'Configure repo.test_cmd in agentic-sre.json (e.g. npm test, pytest, go test ./...)'",
+    "protected_paths": [
+      ".github/",
+      "agentic-sre.json"
+    ]
+  },
+  "source": {
+    "type": "generic",
+    "sentry": {
+      "org": "",
+      "project": "",
+      "environment": "production",
+      "min_events": 1,
+      "query": "is:unresolved level:error"
+    },
+    "datadog": {
+      "site": "datadoghq.com",
+      "monitor_tags": ["env:production"]
+    }
+  },
+  "deploy": {
+    "trigger": "deployment_status",
+    "environment": "production",
+    "smoke_cmd": "",
+    "log_cmd": "",
+    "healthcheck_url": "",
+    "healthcheck_expected_status": 200,
+    "verify_window_minutes": 15,
+    "verify_poll_seconds": 120,
+    "auto_close_after_verify": true
+  },
+  "notify": {
+    "username": "Agentic SRE",
+    "escalate_on_block": true
+  },
+  "mcp_servers": {}
+}

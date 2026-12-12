@@ -1,0 +1,168 @@
+# Stage 4: Agentic SRE — Post-Deploy Verification & Loop-Back
+#
+# Host-agnostic! Works automatically with:
+#   - Vercel, Railway, Fly.io, Cloudflare Pages, GitHub Actions (via `deployment_status`)
+#   - Render, AWS, custom CI (via `workflow_dispatch` with `sha`, or optional Cloudflare Worker)
+#   - Any push-to-deploy repo (set `deploy.trigger: "push"` in `agentic-sre.json`)
+#
+# Runs a $0-LLM Python verification loop first (healthcheck + source recurrence).
+# Only wakes the Verification Agent + loops back to Fix Agent if prod fails!
+name: sre-verify
+
+on:
+  deployment_status:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: Deployed commit SHA (defaults to HEAD)
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+  issues: write
+  pull-requests: read
+  actions: write
+  id-token: write
+
+concurrency:
+  group: sre-verify
+  cancel-in-progress: false
+
+jobs:
+  match:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      github.event_name == 'push' ||
+      (github.event_name == 'deployment_status' && github.event.deployment_status.state == 'success')
+    outputs:
+      sha: ${{ steps.resolve.outputs.sha }}
+      incidents: ${{ steps.find.outputs.incidents }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - id: resolve
+        name: Resolve deployed SHA & check trigger mode
+        run: |
+          TRIGGER=$(jq -r '.deploy.trigger // "deployment_status"' agentic-sre.json)
+          ENV_WANT=$(jq -r '.deploy.environment // "production"' agentic-sre.json)
+          if [ "${{ github.event_name }}" = "push" ] && [ "$TRIGGER" != "push" ]; then
+            echo "deploy.trigger=$TRIGGER (not push); skipping."
+            echo "sha=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "${{ github.event_name }}" = "deployment_status" ]; then
+            DEPLOY_ENV="${{ github.event.deployment.environment }}"
+            if [ -n "$ENV_WANT" ] && [ "$DEPLOY_ENV" != "$ENV_WANT" ]; then
+              echo "Skipping non-matching deployment environment: $DEPLOY_ENV"
+              echo "sha=" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            SHA="${{ github.event.deployment.sha }}"
+          else
+            SHA="${{ inputs.sha || github.sha }}"
+          fi
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+
+      - id: find
+        name: Match deployed incident fixes
+        if: steps.resolve.outputs.sha != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEPLOYED_SHA: ${{ steps.resolve.outputs.sha }}
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          GENERIC_WEBHOOK_URL: ${{ secrets.GENERIC_WEBHOOK_URL }}
+        run: python3 .github/agentic-sre/scripts/deploy_check.py >> "$GITHUB_OUTPUT"
+
+  verify:
+    needs: match
+    if: needs.match.outputs.incidents != '' && needs.match.outputs.incidents != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        incident: ${{ fromJSON(needs.match.outputs.incidents) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - id: poll
+        name: Zero-LLM verification poll (healthcheck + alert source)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INCIDENT_ISSUE: ${{ matrix.incident.issue }}
+          DEPLOYED_SHA: ${{ needs.match.outputs.sha }}
+          SENTRY_READ_TOKEN: ${{ secrets.SENTRY_READ_TOKEN }}
+          DD_API_KEY: ${{ secrets.DD_API_KEY }}
+          DD_APP_KEY: ${{ secrets.DD_APP_KEY }}
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          GENERIC_WEBHOOK_URL: ${{ secrets.GENERIC_WEBHOOK_URL }}
+          SRE_OWNER: ${{ vars.SRE_OWNER }}
+        run: python3 .github/agentic-sre/scripts/verify_loop.py >> "$GITHUB_OUTPUT"
+
+      - name: Build optional MCP config (only on failure)
+        if: steps.poll.outputs.status == 'failed'
+        env:
+          SENTRY_READ_TOKEN: ${{ secrets.SENTRY_READ_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import json, os
+          cfg = json.load(open("agentic-sre.json"))
+          servers = dict(cfg.get("mcp_servers") or {})
+          sentry_tok = (os.environ.get("SENTRY_READ_TOKEN") or "").strip()
+          if sentry_tok and "sentry" not in servers:
+              servers["sentry"] = {
+                  "command": "npx",
+                  "args": ["-y", "@sentry/mcp-server@latest"],
+                  "env": {"SENTRY_ACCESS_TOKEN": sentry_tok},
+              }
+          with open(os.path.join(os.environ["RUNNER_TEMP"], "mcp.json"), "w") as fh:
+              json.dump({"mcpServers": servers}, fh)
+          PY
+
+      - name: Wake Verification Agent to analyze failure
+        if: steps.poll.outputs.status == 'failed'
+        uses: anthropics/claude-code-action@v1
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          prompt: |
+            Read .github/agentic-sre/prompts/verify.md and follow it strictly.
+
+            REPOSITORY: ${{ github.repository }}
+            INCIDENT ISSUE: #${{ matrix.incident.issue }}
+            FIX PR: #${{ matrix.incident.pr }}
+            DEPLOYED_SHA: ${{ needs.match.outputs.sha }}
+            FAILURE_REASON: ${{ steps.poll.outputs.reason }}
+            NEXT_ATTEMPT: ${{ steps.poll.outputs.next_attempt }}
+            SHOULD_RETRY: ${{ steps.poll.outputs.should_retry }}
+            OWNER: ${{ vars.SRE_OWNER }}
+          claude_args: >-
+            --mcp-config ${{ runner.temp }}/mcp.json
+            --max-turns 20
+            --allowedTools "mcp__sentry,Read,Glob,Grep,Bash(gh issue view:*),Bash(gh issue comment:*),Bash(gh issue edit:*),Bash(gh pr view:*)"
+            --disallowedTools "mcp__sentry__update_issue"
+
+      - name: Loop back to Fix Agent (or escalate)
+        if: steps.poll.outputs.status == 'failed'
+        env:
+          GH_TOKEN: ${{ secrets.SRE_WORKFLOW_TOKEN || github.token }}
+          ISSUE_NUM: ${{ matrix.incident.issue }}
+          NEXT_ATTEMPT: ${{ steps.poll.outputs.next_attempt }}
+          SHOULD_RETRY: ${{ steps.poll.outputs.should_retry }}
+        run: |
+          gh issue edit "$ISSUE_NUM" --remove-label fix-deployed || true
+          if [ "$SHOULD_RETRY" = "true" ]; then
+            gh workflow run sre-fix.yml -f issue="$ISSUE_NUM" -f attempt="$NEXT_ATTEMPT" -f reason=recurring || true
+          else
+            gh issue edit "$ISSUE_NUM" --add-label needs-human || true
+          fi

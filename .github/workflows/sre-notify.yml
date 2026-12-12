@@ -1,0 +1,35 @@
+# Multi-channel notification mirror: Slack, Discord, PagerDuty, or Generic webhook.
+#
+# Automatically posts to whichever secret(s) you configure:
+#   - SLACK_WEBHOOK_URL
+#   - DISCORD_WEBHOOK_URL
+#   - PAGERDUTY_ROUTING_KEY (pages ONLY on `needs-human` escalations)
+#   - GENERIC_WEBHOOK_URL
+name: sre-notify
+
+on:
+  issues:
+    types: [opened, closed, labeled]
+  issue_comment:
+    types: [created]
+
+permissions:
+  contents: read
+
+jobs:
+  notify:
+    if: contains(github.event.issue.labels.*.name, 'incident') && !github.event.issue.pull_request
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/agentic-sre/scripts
+
+      - name: Send incident notifications
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          PAGERDUTY_ROUTING_KEY: ${{ secrets.PAGERDUTY_ROUTING_KEY }}
+          GENERIC_WEBHOOK_URL: ${{ secrets.GENERIC_WEBHOOK_URL }}
+        run: python3 .github/agentic-sre/scripts/notify.py

@@ -1,0 +1,43 @@
+# Stage 1 (Optional Zero-Infra Mode): Poll Sentry or Datadog every 10 minutes
+#
+# Zero servers, zero webhooks, zero database. Set `source.type` to `sentry` or
+# `datadog` in `agentic-sre.json` and add the read-only secret.
+# If `source.type` is `generic` (using direct GitHub Issues or the Cloudflare
+# webhook worker), this workflow exits cleanly in <2 seconds.
+name: sre-poll
+
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+  actions: write
+
+concurrency:
+  group: sre-poll
+  cancel-in-progress: false
+
+jobs:
+  poll:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            agentic-sre.json
+            .github/agentic-sre/scripts
+
+      - name: Poll configured alert source
+        env:
+          GH_TOKEN: ${{ secrets.SRE_WORKFLOW_TOKEN || github.token }}
+          SENTRY_READ_TOKEN: ${{ secrets.SENTRY_READ_TOKEN }}
+          SENTRY_ORG: ${{ vars.SENTRY_ORG }}
+          SENTRY_PROJECT: ${{ vars.SENTRY_PROJECT }}
+          DD_API_KEY: ${{ secrets.DD_API_KEY }}
+          DD_APP_KEY: ${{ secrets.DD_APP_KEY }}
+          SRE_OWNER: ${{ vars.SRE_OWNER }}
+        run: python3 .github/agentic-sre/scripts/poll_incidents.py
