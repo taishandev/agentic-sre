@@ -387,13 +387,19 @@ def run_role(
         return 0
 
     if runner == "antigravity":
-        agy = Path.home() / ".local" / "bin" / "agy"
-        if not agy.is_file():
+        import shutil
+
+        agy_bin = shutil.which("agy") or str(Path.home() / ".local" / "bin" / "agy")
+        if not Path(agy_bin).is_file():
             subprocess.run("curl -fsSL https://antigravity.google/cli/install.sh | bash", shell=True, check=True)
-        settings_dir = Path.home() / ".gemini" / "antigravity-cli"
-        settings_dir.mkdir(parents=True, exist_ok=True)
-        (settings_dir / "settings.json").write_text('{"modelProvider":"gemini"}\n', encoding="utf-8")
-        cmd = [str(agy), "-p", prompt, "--output-format", "json", "--print-timeout", "30m", "--dangerously-skip-permissions"]
+            agy_bin = str(Path.home() / ".local" / "bin" / "agy")
+        # Only switch to API-key mode when GEMINI_API_KEY is explicitly provided;
+        # on self-hosted runners signed into Google AI Pro/Ultra, preserve the keyring session!
+        if (os.environ.get("GEMINI_API_KEY") or "").strip():
+            settings_dir = Path.home() / ".gemini" / "antigravity-cli"
+            settings_dir.mkdir(parents=True, exist_ok=True)
+            (settings_dir / "settings.json").write_text('{"modelProvider":"gemini"}\n', encoding="utf-8")
+        cmd = [agy_bin, "-p", prompt, "--output-format", "json", "--print-timeout", "30m", "--dangerously-skip-permissions"]
         if model:
             cmd.extend(["--model", model])
         res = subprocess.run(cmd, cwd=str(root), capture_output=True, text=True)
