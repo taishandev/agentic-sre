@@ -34,10 +34,16 @@ If the repo has NO existing SRE/review workflows (greenfield), skip straight to 
 Ask ONE short, grouped round of questions covering only the missing pieces:
 
 1. **GitHub CLI (only if `gh auth status` failed):** Walk them through `gh auth login` (or GitHub UI `Settings -> Secrets and variables -> Actions`).
-2. **Error Tracking (if NONE was detected):**
-   - **Option A — Free Sentry (Recommended, 2 min):** Install & wire Sentry SDK for their stack with `release = git SHA`, and give the 1 URL to grab DSN + read-only token.
-   - **Option B — Zero-Vendor Built-in Reporter (0 external accounts):** Drop in `snippets/github_error_reporter.py` or `snippets/github-error-reporter.ts` into their global error handler.
-   - **Option C — Existing tool / manual:** Point any alert tool's "Open GitHub Issue" action at their repo with label `incident`.
+2. **Monitoring & Instrumentation (Greenfield OR Existing Audit):**
+   - **If NONE was detected:**
+     - **Option A — Full Sentry Instrumentation (Recommended, 2 min):** Install & wire the Sentry SDK for their exact stack (`@sentry/nextjs`, `@sentry/node`, `sentry-sdk[fastapi/django/celery]`, `sentry-go`, `sentry` Rust crate) covering ALL 4 production essentials:
+       1. **`release = git SHA` + `environment = production`** (reads `VERCEL_GIT_COMMIT_SHA`, `RENDER_GIT_COMMIT`, `FLY_IMAGE_REF`, `GITHUB_SHA`, or `GIT_SHA`) so Fix & Verification agents know which deploy broke/fixed the error.
+       2. **Web routes AND background workers / queues / cron jobs** — wrap entrypoints, async tasks, and scheduled jobs so silent job failures never go unseen.
+       3. **Noise filtering (`before_send` / `ignore_errors`) + secret scrubbing** — drop expected 4xx / client validation / bot-scanner noise and strip auth headers/tokens so alerts only fire on real broken prod behavior.
+       4. **Alert rule + read-only token:** guide them to create 1 alert rule for unresolved/regressed prod errors (and add `SENTRY_READ_TOKEN` for Sentry MCP + polling).
+     - **Option B — Zero-Vendor Built-in Reporter (0 external accounts):** Drop in `snippets/github_error_reporter.py` or `snippets/github-error-reporter.ts` into their global error handler + worker wrappers.
+     - **Option C — Existing tool / manual:** Point any alert tool's "Open GitHub Issue" action at their repo with label `incident`.
+   - **If Sentry / Datadog / monitoring IS already installed:** Audit it silently and flag any of the 4 gaps that starve SRE agents — missing `release` git SHA, uncovered background workers/crons, noisy 4xx alerts without `before_send` filtering, or missing `SENTRY_READ_TOKEN` / MCP context — and offer to patch them cleanly on a PR!
 3. **Hosting, Live-Deploy Wait & Logs:**
    - **Vercel / Railway / Fly / Cloudflare / GH Actions:** `deployment_status` already fires after deploy succeeds — ask for optional `smoke_cmd` / `log_cmd` / `healthcheck_url`.
    - **Render / Async Push Deploys:** Set `deploy.trigger: "push"` AND wire `RENDER_API_KEY` + `RENDER_SERVICE_IDS` (or `deploy.ready_cmd`) so `agentic-sre deploy-check` waits until EVERY service is genuinely live on `DEPLOYED_SHA` before verifying!
